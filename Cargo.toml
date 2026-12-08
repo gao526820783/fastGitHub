@@ -1,0 +1,15 @@
+[package]
+name = "github-accelerator"
+version = "1.0.0"
+edition = "2021"
+description = "GitHub 访问与代码拉取推送加速工具"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"
