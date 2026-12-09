@@ -1,5 +1,5 @@
 //! 原生 GUI 界面（egui / eframe）
-//! 设计系统：Action-First Dashboard — 高频操作置顶，配置下沉
+//! 设计系统 v2：Action-First Dashboard — 高频操作置顶，卡片化布局，统一视觉语言
 //! 无浏览器内核、无 HTTP 服务，界面全部原生绘制在 exe 窗口内
 
 use eframe::egui;
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crate::{api, git, gitproxy, hosts, network, proxy, ssh, utils};
 
-// ---------- 设计系统：配色（Tech / SaaS 工具类） ----------
+// ---------- 设计系统：配色（Tech / SaaS 桌面工具） ----------
 fn c(hex: &str) -> egui::Color32 {
     let h = hex.trim_start_matches('#');
     let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(0);
@@ -20,11 +20,15 @@ fn c(hex: &str) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 const PRIMARY: &str = "#2563EB";
+const PRIMARY_DARK: &str = "#1D4ED8";
+const PRIMARY_LIGHT: &str = "#EFF6FF";
 const INK: &str = "#0F172A";
 const MUTED: &str = "#64748B";
 const LINE: &str = "#E2E8F0";
 const PANEL: &str = "#FFFFFF";
-const CANVAS: &str = "#F8FAFC";
+const CANVAS: &str = "#F1F5F9";
+const NAV_BG: &str = "#0B1220";
+const NAV_TEXT: &str = "#94A3B8";
 const SUCCESS: &str = "#059669";
 const DANGER: &str = "#DC2626";
 const WARN: &str = "#D97706";
@@ -38,9 +42,6 @@ impl Tab {
             Tab::Home => "总览", Tab::Diagnose => "网络诊断", Tab::Hosts => "Hosts 加速",
             Tab::Git => "Git 配置", Tab::Ssh => "SSH 设置", Tab::More => "更多",
         }
-    }
-    fn all() -> [Tab; 6] {
-        [Tab::Home, Tab::Diagnose, Tab::Hosts, Tab::Git, Tab::Ssh, Tab::More]
     }
 }
 
@@ -158,7 +159,6 @@ impl App {
         }
     }
 
-    // 统一执行 UI 发来的命令
     fn handle_actions(&mut self, actions: &Actions) {
         let list = std::mem::take(&mut *actions.borrow_mut());
         for action in list {
@@ -220,7 +220,6 @@ fn configure_fonts(ctx: egui::Context) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
-        // toast 超时清除
         if self.toast.as_ref().map_or(false, |t| t.2.elapsed().as_secs() >= 4) {
             self.toast = None;
         }
@@ -234,61 +233,80 @@ impl eframe::App for App {
 
         let actions: Actions = Rc::new(RefCell::new(Vec::new()));
 
-        // 左侧导航
+        // ---------- 左侧导航（加宽 + 分组 + 精致选中态） ----------
         {
             let tab = self.tab;
             let admin = self.info.admin;
             egui::SidePanel::left("nav")
-                .exact_width(170.0)
-                .frame(egui::Frame::new().fill(c(INK)).inner_margin(egui::Margin::symmetric(10, 16)))
+                .exact_width(208.0)
+                .frame(egui::Frame::new().fill(c(NAV_BG)).inner_margin(
+                    egui::Margin { left: 14, right: 14, top: 22, bottom: 16, ..Default::default() }
+                ))
                 .show(ctx, |ui| {
+                    // Logo 区
+                    ui.horizontal(|ui| {
+                        egui::Frame::new().fill(c(PRIMARY)).corner_radius(egui::CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
+                            ui.label(egui::RichText::new("GH").size(14.0).strong().color(c("#FFFFFF")));
+                        });
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("GitHub 加速助手").size(13.5).strong().color(c("#FFFFFF")));
+                            ui.add_space(1.0);
+                            ui.label(egui::RichText::new("v1.2 · 本地工具").size(10.0).color(c("#64748B")));
+                        });
+                    });
+                    ui.add_space(26.0);
+
+                    // 分组：工作台
+                    ui.label(egui::RichText::new("工作台").size(10.5).strong().color(c("#64748B")));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("GH").size(22.0).strong().color(c("#FFFFFF")));
-                    });
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("GitHub 加速助手").size(12.0).color(c("#CBD5E1")));
-                    });
-                    ui.add_space(20.0);
-                    ui.separator();
-                    ui.add_space(10.0);
                     let mut cur = tab;
-                    for t in Tab::all() {
-                        let selected = cur == t;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(t.label()).size(13.5).color(if selected { c("#FFFFFF") } else { c("#94A3B8") }),
-                        )
-                        .fill(if selected { c(PRIMARY) } else { egui::Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::NONE)
-                        .min_size(egui::vec2(148.0, 36.0));
-                        if ui.add(btn).clicked() { cur = t; }
-                        ui.add_space(3.0);
-                    }
-                    actions.borrow_mut().push(Action::Nav(cur));
-                    ui.add_space(ui.available_height().max(10.0) - 10.0);
-                    ui.separator();
+                    if nav_item(ui, Tab::Home.label(), cur == Tab::Home) { cur = Tab::Home; }
+                    if nav_item(ui, Tab::Diagnose.label(), cur == Tab::Diagnose) { cur = Tab::Diagnose; }
+                    ui.add_space(18.0);
+
+                    // 分组：配置
+                    ui.label(egui::RichText::new("配置").size(10.5).strong().color(c("#64748B")));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(if admin { "●" } else { "○" })
-                            .color(if admin { c(SUCCESS) } else { c("#F59E0B") }).size(12.0));
-                        ui.label(egui::RichText::new(if admin { "管理员权限" } else { "普通权限" })
-                            .size(11.0).color(c("#94A3B8")));
+                    if nav_item(ui, Tab::Hosts.label(), cur == Tab::Hosts) { cur = Tab::Hosts; }
+                    if nav_item(ui, Tab::Git.label(), cur == Tab::Git) { cur = Tab::Git; }
+                    if nav_item(ui, Tab::Ssh.label(), cur == Tab::Ssh) { cur = Tab::Ssh; }
+                    if nav_item(ui, Tab::More.label(), cur == Tab::More) { cur = Tab::More; }
+
+                    if cur != tab { actions.borrow_mut().push(Action::Nav(cur)); }
+
+                    // 底部权限状态（用 bottom_up 锚定，避免被窗口边缘截断）
+                    let bottom_rect = egui::Rect::from_min_max(
+                        egui::pos2(ui.min_rect().left(), ui.max_rect().bottom() - 62.0),
+                        ui.max_rect().max,
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bottom_rect), |ui| {
+                        egui::Frame::new().fill(c("#111C2E")).corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(11, 9)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(if admin { "●" } else { "○" })
+                                    .size(10.0).color(if admin { c(SUCCESS) } else { c(WARN) }));
+                                ui.label(egui::RichText::new(if admin { "管理员权限" } else { "普通权限" })
+                                    .size(11.0).color(c("#CBD5E1")));
+                            });
+                            if !admin {
+                                ui.label(egui::RichText::new("hosts 加速需管理员").size(9.5).color(c("#64748B")));
+                            }
+                        });
                     });
                 });
         }
 
-        // 主内容区
+        // ---------- 主内容区（统一内边距，消除贴边） ----------
         {
             let tab = self.tab;
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(c(CANVAS)))
+                .frame(egui::Frame::new().fill(c(CANVAS)).inner_margin(
+                    egui::Margin { left: 28, right: 28, top: 24, bottom: 20, ..Default::default() }
+                ))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_space(18.0);
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         match tab {
                             Tab::Home => self.page_home(ui, &actions),
                             Tab::Diagnose => self.page_diagnose(ui, &actions),
@@ -297,7 +315,7 @@ impl eframe::App for App {
                             Tab::Ssh => self.page_ssh(ui, &actions),
                             Tab::More => self.page_more(ui, &actions),
                         }
-                        ui.add_space(24.0);
+                        ui.add_space(4.0);
                     });
                 });
         }
@@ -316,7 +334,11 @@ impl eframe::App for App {
 
 impl App {
     fn page_home(&mut self, ui: &mut egui::Ui, a: &Actions) {
-        heading(ui, "总览", "最常用的操作都在这里，打开即可用");
+        // 页头
+        ui.label(egui::RichText::new("总览").size(25.0).strong().color(c(INK)));
+        ui.add_space(3.0);
+        ui.label(egui::RichText::new("最常用的操作都在这里，打开即可用").size(12.5).color(c(MUTED)));
+        ui.add_space(20.0);
 
         let on = self.proxy_on();
         let stats = gitproxy::get_stats();
@@ -326,79 +348,96 @@ impl App {
         let gp = git::get_proxy().0;
         let accel_steps = &self.accel_steps;
 
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").size(13.0).color(if on { c(SUCCESS) } else { c(MUTED) }));
-                ui.label(egui::RichText::new("Git 智能代理").size(16.0).strong().color(c(INK)));
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(if on { "运行中" } else { "未启用" })
-                    .size(11.0).color(if on { c(SUCCESS) } else { c(MUTED) }));
-            });
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(
-                "只代理 GitHub 的 git 操作，内部多 IP 轮换 + 自动重试，根治“时通时断”。命令行与 TortoiseGit 均生效，无需管理员权限。")
-                .size(12.5).color(c(MUTED)));
-            ui.add_space(14.0);
-            if on {
-                if primary_btn(ui, "关闭代理（恢复直连）", egui::vec2(210.0, 40.0)) {
-                    a.borrow_mut().push(Action::DisableProxy);
-                }
-            } else if primary_btn(ui, "启用 Git 智能代理", egui::vec2(210.0, 40.0)) {
-                a.borrow_mut().push(Action::EnableProxy);
-            }
-            if let Some(s) = stats {
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(12.0);
+        // ---------- 主操作卡：Git 智能代理 ----------
+        egui::Frame::new()
+            .fill(c(PANEL))
+            .corner_radius(egui::CornerRadius::same(14))
+            .stroke(egui::Stroke::new(1.0, c(LINE)))
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    stat(ui, "监听端口", &s.port.to_string(), None);
-                    ui.add_space(24.0);
-                    stat(ui, "成功连接", &s.success.to_string(), Some(SUCCESS));
-                    ui.add_space(24.0);
-                    stat(ui, "失败 / 重试", &format!("{} / {}", s.failed, s.retries), None);
-                    ui.add_space(24.0);
-                    stat(ui, "最近使用 IP", if s.last_ip.is_empty() { "-" } else { &s.last_ip }, None);
+                    icon_badge(ui, "⇄", PRIMARY_LIGHT, PRIMARY);
+                    ui.add_space(13.0);
+                    let btn_w = 186.0;
+                    let text_w = ui.available_width() - btn_w - 12.0;
+                    ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Git 智能代理").size(17.0).strong().color(c(INK)));
+                                ui.add_space(8.0);
+                                status_badge(ui, if on { "运行中" } else { "未启用" }, on);
+                            });
+                            ui.add_space(5.0);
+                            ui.label(egui::RichText::new(
+                                "只代理 GitHub 的 git 操作，多 IP 轮换 + 自动重试，根治“时通时断”。命令行与 TortoiseGit 均生效。")
+                                .size(12.0).color(c(MUTED)));
+                        });
+                    });
+                    ui.add_space(ui.available_width() - btn_w);
+                    if on {
+                        if ghost_btn(ui, "关闭代理（恢复直连）", false) { a.borrow_mut().push(Action::DisableProxy); }
+                    } else if primary_btn(ui, "启用 Git 智能代理", egui::vec2(btn_w, 40.0)) {
+                        a.borrow_mut().push(Action::EnableProxy);
+                    }
                 });
-            }
-        });
 
-        egui::Grid::new("home_actions").num_columns(2).spacing(egui::vec2(14.0, 0.0)).show(ui, |ui| {
-            ui.allocate_ui(egui::vec2(340.0, 0.0), |ui| {
-                card(ui, |ui| {
+                if let Some(s) = stats {
+                    ui.add_space(16.0);
+                    egui::Frame::new().fill(c(CANVAS)).corner_radius(egui::CornerRadius::same(9))
+                        .inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                        ui.columns(4, |cols| {
+                            stat(&mut cols[0], "监听端口", &s.port.to_string(), None);
+                            stat(&mut cols[1], "成功连接", &s.success.to_string(), Some(SUCCESS));
+                            stat(&mut cols[2], "失败 / 重试", &format!("{} / {}", s.failed, s.retries), None);
+                            stat(&mut cols[3], "最近使用 IP", if s.last_ip.is_empty() { "-" } else { &s.last_ip }, None);
+                        });
+                    });
+                }
+            });
+        ui.add_space(16.0);
+
+        // ---------- 两个动作卡（等宽填满，消除大片空白） ----------
+        ui.columns(2, |cols| {
+            card(&mut cols[0], |ui| {
+                ui.horizontal(|ui| {
+                    icon_badge(ui, "↑", PRIMARY_LIGHT, PRIMARY);
+                    ui.add_space(10.0);
                     ui.label(egui::RichText::new("一键加速").size(15.0).strong().color(c(INK)));
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("自动完成代理检测、Git 优化、hosts 与 SSH 配置").size(11.5).color(c(MUTED)));
-                    ui.add_space(12.0);
-                    if primary_btn(ui, "开始一键加速", egui::vec2(170.0, 36.0)) {
-                        a.borrow_mut().push(Action::Accelerate);
-                    }
                 });
+                ui.add_space(9.0);
+                ui.label(egui::RichText::new("自动完成代理检测、Git 优化、hosts 与 SSH 配置").size(11.5).color(c(MUTED)));
+                ui.add_space(12.0);
+                if primary_btn(ui, "开始一键加速", egui::vec2(150.0, 34.0)) {
+                    a.borrow_mut().push(Action::Accelerate);
+                }
             });
-            ui.allocate_ui(egui::vec2(340.0, 0.0), |ui| {
-                card(ui, |ui| {
+            card(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    icon_badge(ui, "◎", PRIMARY_LIGHT, PRIMARY);
+                    ui.add_space(10.0);
                     ui.label(egui::RichText::new("网络诊断").size(15.0).strong().color(c(INK)));
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("检测各域名连通性、延迟与 DNS 污染情况").size(11.5).color(c(MUTED)));
-                    ui.add_space(12.0);
-                    if primary_btn(ui, "开始诊断", egui::vec2(170.0, 36.0)) {
-                        a.borrow_mut().push(Action::Diagnose);
-                    }
                 });
+                ui.add_space(9.0);
+                ui.label(egui::RichText::new("检测各域名连通性、延迟与 DNS 污染情况").size(11.5).color(c(MUTED)));
+                ui.add_space(12.0);
+                if primary_btn(ui, "开始诊断", egui::vec2(150.0, 34.0)) {
+                    a.borrow_mut().push(Action::Diagnose);
+                }
             });
-            ui.end_row();
         });
 
+        // ---------- 当前状态 ----------
         card(ui, |ui| {
             ui.label(egui::RichText::new("当前状态").size(14.0).strong().color(c(INK)));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                stat(ui, "管理员权限", if admin { "已获取" } else { "未获取" }, if admin { Some(SUCCESS) } else { Some(WARN) });
-                ui.add_space(28.0);
-                stat(ui, "Hosts 条目", &format!("{} 条", hosts_count), None);
-                ui.add_space(28.0);
-                stat(ui, "SSH 443", if ssh443 { "已配置" } else { "未配置" }, if ssh443 { Some(SUCCESS) } else { None });
-                ui.add_space(28.0);
-                stat(ui, "Git 代理", if gp.is_empty() { "直连" } else { "已设置" }, if gp.is_empty() { None } else { Some(SUCCESS) });
+            ui.add_space(11.0);
+            egui::Frame::new().fill(c(CANVAS)).corner_radius(egui::CornerRadius::same(9))
+                .inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.columns(4, |cols| {
+                    stat_status(&mut cols[0], "管理员权限", if admin { "已获取" } else { "未获取" }, Some(admin));
+                    stat_status(&mut cols[1], "Hosts 条目", &format!("{} 条", hosts_count), None);
+                    stat_status(&mut cols[2], "SSH 443", if ssh443 { "已配置" } else { "未配置" }, Some(ssh443));
+                    stat_status(&mut cols[3], "Git 代理", if gp.is_empty() { "直连" } else { "已设置" }, Some(!gp.is_empty()));
+                });
             });
         });
 
@@ -602,26 +641,67 @@ impl App {
 }
 
 // ---------- 模块级纯 UI 组件 ----------
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let w = ui.available_width();
+    let clicked = ui.add(
+        egui::Button::new(
+            egui::RichText::new(label).size(13.0).strong()
+                .color(if selected { c("#FFFFFF") } else { c(NAV_TEXT) })
+        )
+        .fill(if selected { c(PRIMARY_DARK) } else { egui::Color32::TRANSPARENT })
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(8))
+        .min_size(egui::vec2(w, 38.0))
+    ).clicked();
+    ui.add_space(4.0);
+    clicked
+}
+
+fn icon_badge(ui: &mut egui::Ui, symbol: &str, bg: &str, fg: &str) {
+    egui::Frame::new().fill(c(bg)).corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.label(egui::RichText::new(symbol).size(19.0).strong().color(c(fg)));
+    });
+}
+
+fn status_badge(ui: &mut egui::Ui, text: &str, ok: bool) {
+    egui::Frame::new()
+        .fill(if ok { c("#ECFDF5") } else { c("#F1F5F9") })
+        .corner_radius(egui::CornerRadius::same(20))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(if ok { "●" } else { "○" })
+                    .size(9.0).color(if ok { c(SUCCESS) } else { c(MUTED) }));
+                ui.label(egui::RichText::new(text).size(11.0).strong()
+                    .color(if ok { c(SUCCESS) } else { c(MUTED) }));
+            });
+        });
+}
+
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(c(PANEL))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(12))
         .stroke(egui::Stroke::new(1.0, c(LINE)))
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| { ui.vertical(content); });
-    ui.add_space(14.0);
-}
-fn heading(ui: &mut egui::Ui, title: &str, desc: &str) {
-    ui.label(egui::RichText::new(title).size(21.0).strong().color(c(INK)));
-    ui.add_space(2.0);
-    ui.label(egui::RichText::new(desc).size(12.5).color(c(MUTED)));
     ui.add_space(16.0);
 }
+
+fn heading(ui: &mut egui::Ui, title: &str, desc: &str) {
+    ui.label(egui::RichText::new(title).size(23.0).strong().color(c(INK)));
+    ui.add_space(3.0);
+    ui.label(egui::RichText::new(desc).size(12.5).color(c(MUTED)));
+    ui.add_space(18.0);
+}
+
 fn primary_btn(ui: &mut egui::Ui, text: &str, size: egui::Vec2) -> bool {
-    ui.add(egui::Button::new(egui::RichText::new(text).size(14.0).strong().color(c("#FFFFFF")))
+    ui.add(egui::Button::new(egui::RichText::new(text).size(13.5).strong().color(c("#FFFFFF")))
         .fill(c(PRIMARY)).stroke(egui::Stroke::NONE)
         .corner_radius(egui::CornerRadius::same(8)).min_size(size)).clicked()
 }
+
 fn ghost_btn(ui: &mut egui::Ui, text: &str, danger: bool) -> bool {
     ui.add(egui::Button::new(egui::RichText::new(text).size(12.5)
         .color(if danger { c(DANGER) } else { c(INK) }))
@@ -629,14 +709,30 @@ fn ghost_btn(ui: &mut egui::Ui, text: &str, danger: bool) -> bool {
         .stroke(egui::Stroke::new(1.0, if danger { c("#FECACA") } else { c(LINE) }))
         .corner_radius(egui::CornerRadius::same(7))).clicked()
 }
+
 fn stat(ui: &mut egui::Ui, label: &str, value: &str, color: Option<&str>) {
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(11.5).color(c(MUTED)));
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(value).size(15.0).strong()
+        ui.label(egui::RichText::new(label).size(11.0).color(c(MUTED)));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(value).size(16.0).strong()
             .color(color.map(c).unwrap_or(c(INK))));
     });
 }
+
+fn stat_status(ui: &mut egui::Ui, label: &str, value: &str, state: Option<bool>) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0).color(c(MUTED)));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if let Some(ok) = state {
+                ui.label(egui::RichText::new("●").size(9.0)
+                    .color(if ok { c(SUCCESS) } else { c(WARN) }));
+            }
+            ui.label(egui::RichText::new(value).size(15.0).strong().color(c(INK)));
+        });
+    });
+}
+
 fn chip(ui: &mut egui::Ui, label: &str, value: &str, ok: bool) {
     egui::Frame::new().fill(c(PANEL)).corner_radius(egui::CornerRadius::same(7))
         .stroke(egui::Stroke::new(1.0, c(LINE))).inner_margin(egui::Margin::symmetric(12, 7))
@@ -648,6 +744,7 @@ fn chip(ui: &mut egui::Ui, label: &str, value: &str, ok: bool) {
             });
         });
 }
+
 fn info_row(ui: &mut egui::Ui, k: &str, v: &str) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(k).size(12.0).color(c(MUTED)));
@@ -656,6 +753,7 @@ fn info_row(ui: &mut egui::Ui, k: &str, v: &str) {
     });
     ui.add_space(4.0);
 }
+
 fn draw_toast(ctx: &egui::Context, toast: &Option<(bool, String, Instant)>) {
     if let Some((ok, text, t)) = toast {
         if t.elapsed().as_secs() >= 4 { return; }

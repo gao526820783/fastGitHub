@@ -16,8 +16,8 @@ mod ui;
 use std::process::Command;
 
 const PROXY_PORT: u16 = 17891;
-const WINDOW_W: f32 = 940.0;
-const WINDOW_H: f32 = 640.0;
+const WINDOW_W: f32 = 1040.0;
+const WINDOW_H: f32 = 700.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
