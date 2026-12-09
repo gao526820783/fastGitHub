@@ -1,4 +1,6 @@
 //! API 路由与业务编排
+//! 注：查询类函数由 UI 直接调用底层模块，此处保留以备用
+#![allow(dead_code)]
 use crate::{git, hosts, network, proxy, ssh};
 use serde::Serialize;
 use serde_json::{json, Value};

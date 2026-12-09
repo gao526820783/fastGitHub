@@ -1,67 +1,58 @@
-//! GitHub 加速助手 - 主入口
+//! GitHub 加速助手 - 主入口（原生 GUI，无控制台/无浏览器/无 HTTP 服务）
+// Windows 下使用 windows 子系统，不弹出命令行窗口
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod api;
 mod git;
 mod gitproxy;
 mod hosts;
 mod network;
 mod proxy;
-mod server;
 mod ssh;
 mod utils;
 mod wrappers;
+mod ui;
 
 use std::process::Command;
 
-const DEFAULT_PORT: u16 = 17890;
+const PROXY_PORT: u16 = 17891;
+const WINDOW_W: f32 = 940.0;
+const WINDOW_H: f32 = 640.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let port = args
-        .iter()
-        .position(|a| a == "--port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT);
 
     // Windows 下自动请求管理员权限（hosts 加速需要），--no-elevate 可跳过
     #[cfg(windows)]
     if !args.iter().any(|a| a == "--elevated" || a == "--no-elevate") && !utils::is_admin() {
-        if elevate(&args) {
-            return; // 已拉起 elevated 实例，当前实例退出
+        // 默认不提权：智能代理等核心功能无需管理员权限。
+        // 仅当用户显式传 --elevate 时才请求提权，避免每次启动都弹 UAC。
+        if args.iter().any(|a| a == "--elevate") && elevate(&args) {
+            return;
         }
-        eprintln!("[提示] 未获取管理员权限，hosts 加速功能将不可用（其他功能正常）");
     }
 
-    // 启动 Git 专用智能代理
-    let proxy_port: u16 = 17891;
-    match gitproxy::start(proxy_port) {
-        Ok(_) => println!("[Git 智能代理] 已启动: http://127.0.0.1:{}", proxy_port),
-        Err(e) => eprintln!("[Git 智能代理] 启动失败: {}", e),
+    // 启动 Git 专用智能代理（后台线程，随窗口生命周期运行）
+    match gitproxy::start(PROXY_PORT) {
+        Ok(_) => {}
+        Err(_) => {}
     }
 
-    let url = format!("http://127.0.0.1:{}", port);
-    println!("╔══════════════════════════════════════════╗");
-    println!("║       GitHub 加速助手 v{}              ║", env!("CARGO_PKG_VERSION"));
-    println!("╠══════════════════════════════════════════╣");
-    println!("║  控制面板: {}", url);
-    println!("║  关闭窗口即可停止服务                   ║");
-    println!("╚══════════════════════════════════════════╝");
-    println!();
+    // 启动原生窗口界面
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([WINDOW_W, WINDOW_H])
+            .with_min_inner_size([760.0, 520.0])
+            .with_title("GitHub 加速助手")
+            .with_resizable(true),
+        ..Default::default()
+    };
 
-    // 延迟打开浏览器
-    let url_clone = url.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        open_browser(&url_clone);
-    });
-
-    if let Err(e) = server::start(port) {
-        eprintln!("[启动失败] {}", e);
-        eprintln!("按回车键退出...");
-        let mut input = String::new();
-        use std::io::Read;
-        let _ = std::io::stdin().read_to_string(&mut input);
-    }
+    let _ = eframe::run_native(
+        "GitHub 加速助手",
+        options,
+        Box::new(|cc| Ok(Box::new(ui::App::new(cc)))),
+    );
 }
 
 /// 通过 PowerShell 以管理员身份重新启动自身
@@ -88,20 +79,5 @@ fn elevate(args: &[String]) -> bool {
     match cmd.status() {
         Ok(s) => s.success(),
         Err(_) => false,
-    }
-}
-
-fn open_browser(url: &str) {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "start", "", url]);
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-        let _ = cmd.spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
     }
 }
