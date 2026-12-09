@@ -118,6 +118,9 @@ fn route(method: &str, path: &str, body: &str) -> (u16, &'static str, String) {
             api::ssh_keygen(&email)
         }
         ("POST", "/api/ssh/test") => api::ssh_test(),
+        ("GET", "/api/gitproxy/status") => api::gitproxy_status(),
+        ("POST", "/api/gitproxy/enable") => api::gitproxy_enable(),
+        ("POST", "/api/gitproxy/disable") => api::gitproxy_disable(),
         ("POST", "/api/accelerate") => api::accelerate(),
         ("POST", "/api/wrappers") => api::gen_wrappers(),
         _ => ApiResult::error(format!("未知接口: {} {}", method, path)),

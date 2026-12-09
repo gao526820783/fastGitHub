@@ -23,7 +23,7 @@
                 <button class="nav-item" data-tab="hosts"><span class="ico">▤</span>Hosts 加速</button>
                 <button class="nav-item" data-tab="git"><span class="ico">⑂</span>Git 配置</button>
                 <button class="nav-item" data-tab="ssh"><span class="ico">⚿</span>SSH 设置</button>
-                <button class="nav-item" data-tab="proxy"><span class="ico">⇄</span>代理检测</button>
+                <button class="nav-item" data-tab="proxy"><span class="ico">⇄</span>智能代理</button>
             </nav>
             <div class="sidebar-foot">
                 <div id="adminBadge" class="badge badge-warn">权限检测中...</div>
@@ -146,11 +146,32 @@
                 </div>
             </section>
 
-            <!-- 代理检测 -->
+            <!-- 智能代理 -->
             <section class="tab-content" id="tab-proxy">
+                <div class="card" style="border-color:#a7f3d0;background:linear-gradient(180deg,#f0fdf9,#fff)">
+                    <div class="card-head">
+                        <div><h3>🚀 Git 专用智能代理</h3><p class="hint">只代理 GitHub 的 git 操作，浏览器等其他程序完全不受影响</p></div>
+                        <div id="proxyRunningBadge"></div>
+                    </div>
+                    <p style="font-size:13px;color:var(--text);margin-bottom:16px;line-height:1.8">
+                        开启后，命令行 <code>git</code> 和 <b>TortoiseGit</b> 访问 GitHub 会自动走本地代理。
+                        代理内部对 GitHub 域名做<b>多 IP 轮换 + 自动重试</b>，绕开 DNS 污染和间歇性断连——
+                        这正是你平时拉取/推送失败的根源。<b>无需管理员权限、不改 hosts、不影响其他网站。</b>
+                    </p>
+                    <div class="btn-row">
+                        <button class="btn btn-primary" id="smartProxyEnableBtn">启用 Git 智能代理</button>
+                        <button class="btn btn-danger" id="smartProxyDisableBtn">关闭（恢复直连）</button>
+                        <button class="btn" id="proxyRefreshBtn">刷新状态</button>
+                    </div>
+                    <div id="proxyStats" class="stats-grid" style="margin-top:20px;grid-template-columns:repeat(4,1fr)"></div>
+                    <div class="notice" style="background:var(--primary-light);color:var(--primary)">
+                        💡 提示：TortoiseGit 若单独设置过代理，需要在 TortoiseGit → Settings → Network 中清空，才能继承这里的 Git 全局配置。
+                    </div>
+                </div>
+
                 <div class="card">
                     <div class="card-head">
-                        <div><h3>本地代理端口扫描</h3><p class="hint">自动检测 Clash、v2ray 等常见代理端口</p></div>
+                        <div><h3>本机代理端口扫描</h3><p class="hint">如需使用 Clash、v2ray 等外部代理，可在此查看端口</p></div>
                         <button class="btn" id="proxyScanBtn">重新扫描</button>
                     </div>
                     <div id="proxyList" class="proxy-grid"></div>

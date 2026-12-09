@@ -7,7 +7,7 @@ const TITLES = {
     hosts: ['Hosts 加速', '写入最优 IP，绕过 DNS 污染'],
     git: ['Git 配置', '网络参数调优与代理设置'],
     ssh: ['SSH 设置', '443 端口配置与密钥管理'],
-    proxy: ['代理检测', '扫描本机常见代理端口'],
+    proxy: ['智能代理', '只代理 GitHub 的 git 操作，自动轮换 IP 与重试'],
 };
 
 // Tab 切换
@@ -207,6 +207,34 @@ $('keygenBtn').addEventListener('click', async () => {
     toast(r.message, r.ok ? 'ok' : 'err'); loadSsh();
 });
 
+// Git 智能代理
+async function loadSmartProxy() {
+    const r = await api('/api/gitproxy/status');
+    if (!r.ok) {
+        $('proxyRunningBadge').innerHTML = '<span class="tag tag-bad">未运行</span>';
+        $('proxyStats').innerHTML = '';
+        return;
+    }
+    const d = r.data;
+    $('proxyRunningBadge').innerHTML = d.running
+        ? '<span class="tag tag-ok">● 服务运行中</span>'
+        : '<span class="tag tag-bad">已停止</span>';
+    $('proxyStats').innerHTML = `
+        <div class="stat-card"><div class="stat-label">监听端口</div><div class="stat-value">${d.port}</div></div>
+        <div class="stat-card"><div class="stat-label">成功连接</div><div class="stat-value" style="color:var(--success)">${d.success}</div></div>
+        <div class="stat-card"><div class="stat-label">失败/重试</div><div class="stat-value">${d.failed} / ${d.retries}</div></div>
+        <div class="stat-card"><div class="stat-label">最近使用 IP</div><div class="stat-value" style="font-size:13px">${d.last_ip || '-'}</div></div>`;
+}
+$('smartProxyEnableBtn').addEventListener('click', async () => {
+    const r = await api('/api/gitproxy/enable', {});
+    toast(r.message, r.ok ? 'ok' : 'err'); loadStatus();
+});
+$('smartProxyDisableBtn').addEventListener('click', async () => {
+    const r = await api('/api/gitproxy/disable', {});
+    toast(r.message, r.ok ? 'ok' : 'err'); loadStatus();
+});
+$('proxyRefreshBtn').addEventListener('click', loadSmartProxy);
+
 // 代理
 async function loadProxies() {
     const btn = $('proxyScanBtn');
@@ -235,4 +263,5 @@ loadStatus();
 loadHosts();
 loadGit();
 loadSsh();
+loadSmartProxy();
 loadProxies();

@@ -1,6 +1,7 @@
 //! GitHub 加速助手 - 主入口
 mod api;
 mod git;
+mod gitproxy;
 mod hosts;
 mod network;
 mod proxy;
@@ -29,6 +30,13 @@ fn main() {
             return; // 已拉起 elevated 实例，当前实例退出
         }
         eprintln!("[提示] 未获取管理员权限，hosts 加速功能将不可用（其他功能正常）");
+    }
+
+    // 启动 Git 专用智能代理
+    let proxy_port: u16 = 17891;
+    match gitproxy::start(proxy_port) {
+        Ok(_) => println!("[Git 智能代理] 已启动: http://127.0.0.1:{}", proxy_port),
+        Err(e) => eprintln!("[Git 智能代理] 启动失败: {}", e),
     }
 
     let url = format!("http://127.0.0.1:{}", port);

@@ -36,6 +36,8 @@ pub fn status() -> ApiResult {
         .into_iter()
         .filter(|p| p.running)
         .collect();
+    let smart_proxy = crate::gitproxy::get_stats();
+    let smart_proxy_running = smart_proxy.as_ref().map_or(false, |s| s.running);
     let data = json!({
         "admin": h.admin,
         "hosts_entries": h.entry_count,
@@ -43,6 +45,7 @@ pub fn status() -> ApiResult {
         "ssh_key": s.key_exists,
         "git_proxy": http_proxy,
         "git_https_proxy": https_proxy,
+        "smart_proxy_running": smart_proxy_running,
         "local_proxies": proxies,
         "version": env!("CARGO_PKG_VERSION"),
     });
@@ -162,6 +165,35 @@ pub fn ssh_test() -> ApiResult {
         ApiResult::success(output)
     } else {
         ApiResult::error(output)
+    }
+}
+
+/// Git 智能代理状态
+pub fn gitproxy_status() -> ApiResult {
+    match crate::gitproxy::get_stats() {
+        Some(stats) => ApiResult::success_data("ok", to_value(&stats)),
+        None => ApiResult::error("Git 智能代理未运行"),
+    }
+}
+
+/// 启用 Git 智能代理：把 git 的 http.proxy 指向本地代理
+pub fn gitproxy_enable() -> ApiResult {
+    let url = format!("http://127.0.0.1:{}", 17891u16);
+    match git::set_proxy(&url) {
+        Ok(_) => ApiResult::success(format!(
+            "Git 智能代理已启用（{}）。现在命令行和 TortoiseGit 的 GitHub 操作会自动走本地代理，\
+             内部多 IP 轮换 + 自动重试，无需管理员权限。",
+            url
+        )),
+        Err(e) => ApiResult::error(e),
+    }
+}
+
+/// 关闭 Git 智能代理
+pub fn gitproxy_disable() -> ApiResult {
+    match git::clear_proxy() {
+        Ok(msg) => ApiResult::success(format!("{}。Git 已恢复直连。", msg)),
+        Err(e) => ApiResult::error(e),
     }
 }
 
