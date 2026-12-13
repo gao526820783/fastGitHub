@@ -224,6 +224,12 @@ unsafe fn hide_main_window() {
     }
 }
 
+/// 标题栏“最小化”按钮入口：隐藏窗口到托盘，进程与托盘图标继续存活。
+/// 隐藏后界面线程不再绘制，恢复只能靠托盘线程，与右键菜单“隐藏窗口”是同一条路径。
+pub fn minimize_to_tray() {
+    unsafe { hide_main_window() }
+}
+
 unsafe fn toggle_main_window() {
     let hwnd = main_window();
     if hwnd == 0 {

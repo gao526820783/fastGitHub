@@ -836,6 +836,9 @@ impl App {
                 if ghost_btn_sized(ui, "×", true, egui::vec2(24.0, 24.0)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                if ghost_btn_sized(ui, "—", false, egui::vec2(24.0, 24.0)) {
+                    crate::tray::minimize_to_tray();
+                }
                 if ghost_btn_sized(ui, if self.expanded { "收起" } else { "展开" }, false, egui::vec2(48.0, 24.0)) {
                     a.borrow_mut().push(Action::ToggleExpand);
                 }
