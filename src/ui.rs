@@ -833,14 +833,16 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // right_to_left 布局：添加顺序即从右往左的排列顺序。
+                // 视觉从左到右是「最小化 — / 展开 □ / 关闭 ×」，所以这里反着加。
                 if ghost_btn_sized(ui, "×", true, egui::vec2(24.0, 24.0)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                if ghost_btn_sized(ui, if self.expanded { "▣" } else { "□" }, false, egui::vec2(24.0, 24.0)) {
+                    a.borrow_mut().push(Action::ToggleExpand);
+                }
                 if ghost_btn_sized(ui, "—", false, egui::vec2(24.0, 24.0)) {
                     crate::tray::minimize_to_tray();
-                }
-                if ghost_btn_sized(ui, if self.expanded { "收起" } else { "展开" }, false, egui::vec2(48.0, 24.0)) {
-                    a.borrow_mut().push(Action::ToggleExpand);
                 }
                 if self.busy {
                     ui.add(egui::Spinner::new().size(12.0).color(primary()));
