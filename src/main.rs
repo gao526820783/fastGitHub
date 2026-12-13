@@ -143,6 +143,14 @@ fn main() {
         return;
     }
 
+    // 卸载清理模式：由安装包卸载时调用，必须在提权和单实例检查之前。
+    // 完整恢复 hosts / 根证书 / git 代理 / 注册表 PAC，避免卸载后 hosts 指向
+    // 127.0.0.1 但 nginx 已被删除导致断网。disable_all 内部自行处理提权。
+    if args.iter().any(|a| a == "--cleanup") {
+        let result = api::disable_all();
+        std::process::exit(if result.ok { 0 } else { 1 });
+    }
+
     // 默认不提权：智能代理等核心功能无需管理员权限，避免每次启动都弹 UAC。
     // 仅当显式传 --elevate 且当前不是管理员时，才通过 UAC 重新启动自身。
     #[cfg(windows)]

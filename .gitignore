@@ -46,6 +46,9 @@ Thumbs.db
 /nginx/conf/uwsgi_params
 /nginx/conf/win-utf
 
+# 编译产物：从源码 cargo build 生成，不入源码仓库
+/github-accelerator.exe
+
 # 备份与临时排查产物
 *.bak
 *.bak-*
@@ -55,3 +58,7 @@ page4.html
 direct.html
 render.png
 ip_watch.py
+
+# 安装包打包：只保留 setup.iss 脚本入库，捆绑的 redist 与编译产物不入库
+/installer/vc_redist.x64.exe
+/installer/output/

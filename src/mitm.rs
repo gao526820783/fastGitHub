@@ -92,67 +92,97 @@ pub fn status() -> MitmStatus {
     }
 }
 
-/// 找 openssl：优先 Git for Windows 自带的，其次 PATH。
-fn find_openssl() -> Option<PathBuf> {
-    let candidates = [
-        r"C:\Program Files\Git\usr\bin\openssl.exe",
-        r"C:\Program Files (x86)\Git\usr\bin\openssl.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let (code, _, _) = crate::utils::run_command("openssl", &["version"]);
-    if code == 0 {
-        return Some(PathBuf::from("openssl"));
-    }
-    None
-}
-
-/// 证书缺失时自动生成。已存在则直接复用，避免每次启用都重签。
+/// 证书缺失时用纯 Rust 现场生成（不依赖 openssl / Git for Windows）。
+///
+/// 旧实现调用外部 openssl 且用相对路径 `-keyout ca.key`，而 run_command 不设工作目录，
+/// 证书被写到 exe 所在目录、certs_ready() 却去 nginx\certs\ 找，导致永远报“证书不完整”。
+/// 分发到没有 Git 的机器上更是直接找不到 openssl。改用 rcgen 在进程内生成，
+/// 既修掉路径 bug，又让安装包无需任何外部依赖。
+///
+/// 证书按机生成：CA 私钥只在本地留存，绝不随安装包分发，避免所有用户共用同一把根私钥。
 fn ensure_certs() -> Result<(), String> {
     if certs_ready() {
         return Ok(());
     }
-    let openssl = find_openssl().ok_or_else(|| {
-        "缺少证书且找不到 openssl。请安装 Git for Windows，或先运行 nginx\\certs\\生成证书.bat".to_string()
-    })?;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+    use time::{Duration, OffsetDateTime};
+
     let dir = cert_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建证书目录失败：{e}"))?;
-    let cnf = dir.join("openssl.cnf");
-    if !cnf.exists() {
-        return Err(format!("缺少证书配置 {}，请先运行 nginx\\certs\\生成证书.bat", cnf.display()));
-    }
-    let os = openssl.to_string_lossy().to_string();
-    let run = |args: &[&str]| -> Result<(), String> {
-        let (code, _, err) = crate::utils::run_command(&os, args);
-        if code != 0 {
-            return Err(format!("openssl 执行失败：{err}"));
-        }
-        Ok(())
+    let day = Duration::days(1);
+    let yesterday = OffsetDateTime::now_utc().checked_sub(day).unwrap_or(OffsetDateTime::now_utc());
+
+    // 根 CA：CA:true、可签发证书，10 年有效期。
+    // 用 CertifiedIssuer 同时拿到自签证书和签发器，供服务器证书签名。
+    let mut ca_params = CertificateParams::new(Vec::new())
+        .map_err(|e| format!("创建根 CA 参数失败：{e}"))?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+    ];
+    ca_params.not_before = yesterday;
+    ca_params.not_after = OffsetDateTime::now_utc() + Duration::days(3650);
+    ca_params.distinguished_name.push(DnType::CountryName, "CN");
+    ca_params.distinguished_name.push(DnType::OrganizationName, "GitHub Accelerator");
+    ca_params.distinguished_name.push(DnType::CommonName, CA_SUBJECT);
+    let ca_key = KeyPair::generate().map_err(|e| format!("生成根 CA 密钥失败：{e}"))?;
+    let ca_pem = ca_params
+        .self_signed(&ca_key)
+        .map_err(|e| format!("签发根 CA 失败：{e}"))?
+        .pem();
+    let ca_key_pem = ca_key.serialize_pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    // 服务器证书：SAN 覆盖全部加速域名，由根 CA 签发，有效期 825 天
+    let san: Vec<String> = MITM_DOMAINS.iter().map(|d| d.to_string()).collect();
+    let mut server_params = CertificateParams::new(san)
+        .map_err(|e| format!("创建服务器证书参数失败：{e}"))?;
+    server_params.is_ca = IsCa::NoCa;
+    server_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.use_authority_key_identifier_extension = true;
+    server_params.not_before = yesterday;
+    server_params.not_after = OffsetDateTime::now_utc() + Duration::days(825);
+    server_params.distinguished_name.push(DnType::CountryName, "CN");
+    server_params.distinguished_name.push(DnType::OrganizationName, "GitHub Accelerator");
+    server_params.distinguished_name.push(DnType::CommonName, "github.com");
+    let server_key = KeyPair::generate().map_err(|e| format!("生成服务器密钥失败：{e}"))?;
+    let server_pem = server_params
+        .signed_by(&server_key, &issuer)
+        .map_err(|e| format!("签发服务器证书失败：{e}"))?
+        .pem();
+    let server_key_pem = server_key.serialize_pem();
+
+    // 原子写入：先全部生成在内存，落盘时任一失败就清理半套文件，
+    // 避免留下“ca.crt 有、server.crt 没有”的残缺状态。
+    let write = |name: &str, content: &str| -> Result<(), String> {
+        let path = dir.join(name);
+        std::fs::write(&path, content)
+            .map_err(|e| format!("写入 {} 失败：{e}", path.display()))
     };
-    let cnf_s = cnf.to_string_lossy().to_string();
-    run(&[
-        "req", "-x509", "-newkey", "rsa:2048",
-        "-keyout", "ca.key", "-out", "ca.crt",
-        "-days", "3650", "-nodes",
-        "-config", &cnf_s, "-extensions", "v3_ca",
-    ])?;
-    run(&[
-        "req", "-newkey", "rsa:2048",
-        "-keyout", "server.key", "-out", "server.csr",
-        "-nodes", "-config", &cnf_s,
-    ])?;
-    run(&[
-        "x509", "-req", "-in", "server.csr",
-        "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
-        "-out", "server.crt", "-days", "825", "-sha256",
-        "-extfile", &cnf_s, "-extensions", "v3_server",
-    ])?;
+    let result = (|| {
+        write("ca.key", &ca_key_pem)?;
+        write("ca.crt", &ca_pem)?;
+        write("server.key", &server_key_pem)?;
+        write("server.crt", &server_pem)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for name in ["ca.key", "ca.crt", "server.key", "server.crt"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        return Err(e);
+    }
     if !certs_ready() {
-        return Err("证书生成后仍不完整，请手动运行 nginx\\certs\\生成证书.bat".into());
+        return Err("证书生成后仍不完整，请检查证书目录写入权限".into());
     }
     Ok(())
 }
