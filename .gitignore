@@ -58,6 +58,9 @@ page4.html
 direct.html
 render.png
 ip_watch.py
+# GUI 排查截图（临时产物）
+gui-*.bmp
+gui-*.png
 
 # 安装包打包：只保留 setup.iss 脚本入库，捆绑的 redist 与编译产物不入库
 /installer/vc_redist.x64.exe
