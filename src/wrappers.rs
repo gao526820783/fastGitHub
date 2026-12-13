@@ -24,7 +24,7 @@ if !COUNT! GEQ %MAX_RETRY% (
     exit /b 1
 )
 echo [重试] 等待 3 秒后重试...
-timeout /t 3 /nobreak >nul
+ping -n 4 127.0.0.1 >nul
 goto retry
 "#;
 
@@ -50,7 +50,7 @@ if !COUNT! GEQ %MAX_RETRY% (
     exit /b 1
 )
 echo [重试] 等待 3 秒后重试...
-timeout /t 3 /nobreak >nul
+ping -n 4 127.0.0.1 >nul
 goto retry
 "#;
 

@@ -15,3 +15,27 @@
 .idea/
 Thumbs.db
 .DS_Store
+
+# WorkBuddy / 索引工具的项目数据（工作日志、代码索引缓存）
+.workbuddy/
+.codegraph/
+
+# nginx 运行时生成：根 CA 私钥、服务证书、日志、配置备份
+# 私钥绝不能入库；保留 openssl.cnf 与生成证书.bat 以便重新生成
+/nginx/certs/ca.crt
+/nginx/certs/ca.key
+/nginx/certs/ca.srl
+/nginx/certs/server.crt
+/nginx/certs/server.key
+/nginx/logs/
+/nginx/conf/*.bak*
+
+# 备份与临时排查产物
+*.bak
+*.bak-*
+nginx.zip
+page3.html
+page4.html
+direct.html
+render.png
+ip_watch.py

@@ -1,0 +1,33 @@
+[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = dn
+
+[dn]
+C = CN
+O = GitHub Accelerator
+CN = GitHub Accelerator Root CA
+
+[v3_ca]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:true, pathlen:1
+keyUsage = critical, digitalSignature, cRLSign, keyCertSign
+
+[v3_server]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+# 浏览器只认 SAN，不认 CN。用通配符覆盖全部子域，避免逐个域名列举遗漏。
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = github.com
+DNS.2 = *.github.com
+DNS.3 = githubusercontent.com
+DNS.4 = *.githubusercontent.com
+DNS.5 = githubassets.com
+DNS.6 = *.githubassets.com

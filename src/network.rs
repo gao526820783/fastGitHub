@@ -2,6 +2,7 @@
 use crate::utils::{run_command, GITHUB_DOMAINS};
 use serde::Serialize;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,8 +132,7 @@ pub fn check_domain(domain: &str) -> DomainStatus {
 
     let mut best: Option<u64> = None;
     let mut reachable = false;
-    for ip in candidates.iter().take(6) {
-        let r = test_tcp_latency(ip, 443, 2500);
+    for r in test_latencies(&candidates) {
         if r.success {
             reachable = true;
             let ms = r.latency_ms.unwrap_or(u64::MAX);
@@ -152,37 +152,69 @@ pub fn check_domain(domain: &str) -> DomainStatus {
     }
 }
 
-/// 综合诊断
-pub fn full_diagnostic() -> Vec<DomainStatus> {
-    GITHUB_DOMAINS
-        .iter()
-        .take(5)
-        .map(|d| check_domain(d))
-        .collect()
+/// 并行测试多个 IP 的 443 延迟（串行时最坏要 候选数 × 超时）
+fn test_latencies(ips: &[String]) -> Vec<LatencyResult> {
+    thread::scope(|s| {
+        let handles: Vec<_> = ips
+            .iter()
+            .take(6)
+            .map(|ip| s.spawn(move || test_tcp_latency(ip, 443, 2500)))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
-/// 获取最优 hosts 条目（每个域名选延迟最低的 IP）
+/// 综合诊断（域名之间并行：串行时每个域名都要 DoH + 多个 IP 测速，最坏要几分钟）
+pub fn full_diagnostic() -> Vec<DomainStatus> {
+    let domains: Vec<&str> = GITHUB_DOMAINS.iter().take(5).copied().collect();
+    thread::scope(|s| {
+        let handles: Vec<_> = domains
+            .iter()
+            .map(|d| s.spawn(move || check_domain(*d)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(domains.iter())
+            .map(|(h, d)| {
+                h.join().unwrap_or_else(|_| DomainStatus {
+                    domain: d.to_string(),
+                    system_ips: Vec::new(),
+                    doh_ips: Vec::new(),
+                    reachable: false,
+                    best_latency_ms: None,
+                    dns_polluted: false,
+                })
+            })
+            .collect()
+    })
+}
+
+/// 获取最优 hosts 条目（每个域名选延迟最低的 IP，域名之间并行）
 pub fn get_best_hosts_entries() -> Vec<(String, String)> {
-    GITHUB_DOMAINS
-        .iter()
-        .filter_map(|domain| {
-            let mut ips = doh_query(domain);
-            if ips.is_empty() {
-                ips = get_fallback_ips(domain);
+    thread::scope(|s| {
+        let handles: Vec<_> = GITHUB_DOMAINS
+            .iter()
+            .map(|d| s.spawn(move || best_entry(d)))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
+}
+
+fn best_entry(domain: &str) -> Option<(String, String)> {
+    let mut ips = doh_query(domain);
+    if ips.is_empty() {
+        ips = get_fallback_ips(domain);
+    }
+    let mut best: Option<(String, u64)> = None;
+    for r in test_latencies(&ips) {
+        if r.success {
+            let ms = r.latency_ms.unwrap_or(u64::MAX);
+            if best.as_ref().map_or(true, |(_, b)| ms < *b) {
+                best = Some((r.ip, ms));
             }
-            let mut best: Option<(String, u64)> = None;
-            for ip in ips.iter().take(6) {
-                let r = test_tcp_latency(ip, 443, 2500);
-                if r.success {
-                    let ms = r.latency_ms.unwrap_or(u64::MAX);
-                    if best.as_ref().map_or(true, |(_, b)| ms < *b) {
-                        best = Some((ip.clone(), ms));
-                    }
-                }
-            }
-            best.map(|(ip, _)| ((*domain).to_string(), ip))
-        })
-        .collect()
+        }
+    }
+    best.map(|(ip, _)| (domain.to_string(), ip))
 }
 
 /// 判断 IP 是否属于 GitHub 官方网段
@@ -198,7 +230,7 @@ fn is_github_ip(ip: &str) -> bool {
     )
 }
 
-fn get_fallback_ips(domain: &str) -> Vec<String> {
+pub(crate) fn get_fallback_ips(domain: &str) -> Vec<String> {
     match domain {
         "github.com" | "www.github.com" => vec![
             "140.82.112.3".into(), "140.82.113.3".into(),
