@@ -71,6 +71,15 @@ const BAD_IP_THRESHOLD: u32 = 2;
 
 static PROXY_STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
 
+/// 本机代理身份探针：GUI 与 `--mcp` 是两个独立进程，谁先起来谁持有 17891 端口，
+/// 另一个通过 GET /__accel_probe 确认端口上是本工具的代理，而不是别的程序。
+const PROBE_TOKEN: &str = "github-accelerator-proxy/1";
+/// 绑定端口被占用时的重试次数与间隔：覆盖两个进程同时启动、旧 owner 正在退出的竞争窗口。
+const BIND_RETRIES: u32 = 5;
+const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(120);
+/// owner 退出后，共享进程每隔多久检查一次并尝试接管端口。
+const TAKEOVER_INTERVAL: Duration = Duration::from_secs(2);
+
 /// 无 SNI 模式用的证书校验器：连接目标是 DoH 验证过的 GitHub 官方 IP，
 /// 且用 IP 作为 ServerName（本来就没有主机名可校验），因此跳过标准主机名验证。
 /// 等价于此前的 Python 原型 CERT_NONE；TLS 加密本身仍然有效。
@@ -135,10 +144,65 @@ fn nosni_tls_config() -> Arc<ClientConfig> {
         .clone()
 }
 
-/// 启动代理服务器（非阻塞，在后台线程运行）
+/// 探测指定端口上是否已经运行着本工具的代理。
+/// 只连 127.0.0.1，发一个专用探针请求，靠响应里的 token 确认是自己人，
+/// 避免把别的程序占用的端口误当成代理而静默跳过启动。
+fn probe_proxy(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let req = format!(
+        "GET /__accel_probe HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) => String::from_utf8_lossy(&buf[..n]).contains(PROBE_TOKEN),
+        Err(_) => false,
+    }
+}
+
+/// 把监听循环挂到一个 listener 上。owner 进程和接管者共用这一段。
+fn serve_listener(listener: TcpListener, state: Arc<Mutex<State>>) {
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(client) = stream {
+                let s = state.clone();
+                thread::spawn(move || handle_client(client, s));
+            }
+        }
+    });
+}
+
+/// 共享模式：端口上已有本工具的另一个进程在服务。
+/// 本进程不再重复 bind，但保持 PROXY_STATE 为 running，让 gitproxy_enable / status 照常工作；
+/// 同时开守护线程，一旦 owner 退出（端口消失）就抢注接管，避免代理随 owner 一起死掉。
+fn serve_shared(port: u16, state: Arc<Mutex<State>>) {
+    thread::spawn(move || loop {
+        thread::sleep(TAKEOVER_INTERVAL);
+        if probe_proxy(port) {
+            continue; // owner 还活着
+        }
+        // owner 已退出：抢注端口。抢不到说明别的共享者先接管了，下一轮继续等。
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            serve_listener(listener, state.clone());
+            let warm = state.clone();
+            thread::spawn(move || refresh_cache(&warm, None));
+            break;
+        }
+    });
+}
+
+/// 启动代理服务器（非阻塞，在后台线程运行）。
+/// GUI 与 --mcp 是两个进程，都会调用这里；通过 probe + takeover 保证只有一个真正 bind，
+/// 另一个共享同一端口，避免 os error 10048 让整个功能显示“启动失败”。
 pub fn start(port: u16) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("代理端口 {} 启动失败: {}", port, e))?;
     let state = Arc::new(Mutex::new(State {
         stats: ProxyStats {
             running: true,
@@ -151,17 +215,41 @@ pub fn start(port: u16) -> Result<(), String> {
     }));
     let _ = PROXY_STATE.set(state.clone());
 
-    let warm = state.clone();
-    thread::spawn(move || refresh_cache(&warm, None));
-
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            if let Ok(client) = stream {
-                let s = state.clone();
-                thread::spawn(move || handle_client(client, s));
+    // 竞争窗口内重试 bind：两个进程几乎同时启动时，占位方可能还没进入 accept，
+    // 也可能旧 owner 刚退出、端口处于 TIME_WAIT。重试若干次再判定。
+    let mut listener = None;
+    let mut last_err = None;
+    for _ in 0..BIND_RETRIES {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                thread::sleep(BIND_RETRY_INTERVAL);
             }
         }
-    });
+    }
+
+    match listener {
+        Some(listener) => {
+            let warm = state.clone();
+            thread::spawn(move || refresh_cache(&warm, None));
+            serve_listener(listener, state);
+        }
+        None => {
+            // 端口被占：只有确认是本工具自己的代理才共享，其它程序占用仍是真错误。
+            if probe_proxy(port) {
+                serve_shared(port, state);
+            } else {
+                let detail = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "未知错误".into());
+                return Err(format!("代理端口 {} 启动失败: {}", port, detail));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -203,6 +291,18 @@ fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
     }
     let method = parts[0];
     let target = parts[1];
+
+    // 跨进程共享探针：GUI / --mcp 两个进程靠它确认 17891 上是本工具的代理，
+    // 从而安全地共享端口而不是互相报 os error 10048。
+    if method == "GET" && (target == "/__accel_probe" || target.starts_with("/__accel_probe?")) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            PROBE_TOKEN.len(), PROBE_TOKEN
+        );
+        let _ = client.write_all(response.as_bytes());
+        return;
+    }
 
     // 浏览器加速用的 PAC 脚本：浏览器访问 AutoConfigURL 时发的是普通 GET，
     // 由本代理直接提供，避免再起一个 HTTP 服务或往磁盘落文件。

@@ -29,6 +29,22 @@ Thumbs.db
 /nginx/certs/server.key
 /nginx/logs/
 /nginx/conf/*.bak*
+/nginx/temp/
+
+# nginx 发行包附带的文档与示例配置（非交付物，不入库）
+/nginx/CODE_OF_CONDUCT.md
+/nginx/CONTRIBUTING.md
+/nginx/SECURITY.md
+/nginx/contrib/
+/nginx/docs/
+/nginx/html/
+/nginx/conf/fastcgi.conf
+/nginx/conf/fastcgi_params
+/nginx/conf/koi-utf
+/nginx/conf/koi-win
+/nginx/conf/scgi_params
+/nginx/conf/uwsgi_params
+/nginx/conf/win-utf
 
 # 备份与临时排查产物
 *.bak
