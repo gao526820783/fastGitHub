@@ -42,11 +42,71 @@ pub fn run_command(program: &str, args: &[&str]) -> (i32, String, String) {
     match cmd.output() {
         Ok(out) => (
             out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            decode_output(&out.stdout).trim().to_string(),
+            decode_output(&out.stderr).trim().to_string(),
         ),
         Err(e) => (-1, String::new(), e.to_string()),
     }
+}
+
+/// 解码子进程输出。git 输出 UTF-8，但 taskkill / reg / certutil 这些系统命令按系统代码页
+/// 输出（中文系统是 GBK）。一律按 UTF-8 解码会把失败原因变成乱码，界面上只剩一排方框，
+/// 用户无从判断到底哪里失败。合法 UTF-8 原样返回，否则按系统 ANSI 代码页解码。
+#[cfg(windows)]
+fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetACP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte: i32,
+            wide_char_str: *mut u16,
+            wide_char: i32,
+        ) -> i32;
+    }
+
+    let fallback = || String::from_utf8_lossy(bytes).to_string();
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return fallback();
+    }
+    unsafe {
+        let code_page = GetACP();
+        let len = MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if len <= 0 {
+            return fallback();
+        }
+        let mut wide = vec![0u16; len as usize];
+        let written = MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            len,
+        );
+        if written <= 0 {
+            return fallback();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 /// 执行 shell 命令 (通过 cmd /c 或 sh -c)

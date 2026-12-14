@@ -27,6 +27,7 @@ Thumbs.db
 /nginx/certs/ca.srl
 /nginx/certs/server.crt
 /nginx/certs/server.key
+/nginx/certs/meta.json
 /nginx/logs/
 /nginx/conf/*.bak*
 /nginx/temp/

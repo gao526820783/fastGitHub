@@ -114,6 +114,12 @@ fn read_pid() -> Option<u32> {
 }
 
 /// 按 PID 查进程镜像名；查不到说明进程已经退出。
+///
+/// 进程不存在时 `tasklist` 仍然返回 0，并输出一行本地化的提示（英文是
+/// “INFO: No tasks are running which match the specified criteria.”）。旧实现直接取
+/// 第一个字段当镜像名，会把这句提示当成“进程还活着”，`stop_nginx` 因此永远等不到退出，
+/// 白等几秒后还误报结束失败。这里改为核对 CSV 行里的 PID 字段：提示行没有 PID，
+/// 自然被排除，结果与系统语言无关。
 fn process_image(pid: u32) -> Option<String> {
     let (code, stdout, _) = crate::utils::run_command(
         "tasklist",
@@ -122,13 +128,16 @@ fn process_image(pid: u32) -> Option<String> {
     if code != 0 {
         return None;
     }
-    let line = stdout.lines().next()?;
-    let name = line.split(',').next()?.trim().trim_matches('"').to_ascii_lowercase();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    let wanted = pid.to_string();
+    stdout.lines().find_map(|line| {
+        let mut fields = line.split(',').map(|f| f.trim().trim_matches('"'));
+        let name = fields.next()?;
+        if fields.next()? != wanted {
+            return None;
+        }
+        let name = name.to_ascii_lowercase();
+        (!name.is_empty()).then_some(name)
+    })
 }
 
 /// 本工具自己的 nginx：pid 文件里的进程还活着，且镜像名确实是 nginx.exe。

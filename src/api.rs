@@ -597,13 +597,19 @@ pub fn residual_report() -> Vec<String> {
         items.push("上次浏览器加速没有恢复干净（恢复快照仍在）".to_string());
     }
 
-    if let Ok(Some(value)) = git::get_github_proxy() {
-        if git::is_local_smart_proxy(&value, crate::PROXY_PORT) && !serving {
-            items.push("Git 的 GitHub 专属代理仍指向本工具端口，但本地代理没有在运行".to_string());
+    // 恢复快照在“已启用”期间本来就该存在（启用时保存、关闭时才删除），只有 Git 已经不再
+    // 指向本工具端口时，它才是上次没恢复干净的残留；否则每次启用智能代理都会误报一条残留。
+    match git::get_github_proxy() {
+        Ok(Some(value)) if git::is_local_smart_proxy(&value, crate::PROXY_PORT) => {
+            if !serving {
+                items.push("Git 的 GitHub 专属代理仍指向本工具端口，但本地代理没有在运行".to_string());
+            }
         }
-    }
-    if has_pending_gitproxy_restore() {
-        items.push("存在尚未恢复的 Git 智能代理快照".to_string());
+        _ => {
+            if has_pending_gitproxy_restore() {
+                items.push("存在尚未恢复的 Git 智能代理快照".to_string());
+            }
+        }
     }
     if let Some(err) = read_restore_errors() {
         items.push(format!("上次退出时的恢复没有完成：{err}"));
