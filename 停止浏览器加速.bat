@@ -2,14 +2,21 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-echo 正在停止 nginx 反代...
-nginx\nginx.exe -p "%~dp0nginx" -c conf/nosni.conf -s quit 2>nul
-
-echo 正在停止 IP 守护...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | Where-Object { $_.CommandLine -like '*ip_watch.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" 2>nul
-
+echo ============================================
+echo   浏览器加速由主程序管理
+echo ============================================
 echo.
-echo 已停止。确认端口状态：
-netstat -ano | findstr ":17894" | findstr LISTENING || echo   17894 已释放
+echo 关闭主程序时会自动还原：系统 PAC、Git 代理、hosts 里的 MITM 记录与根证书。
 echo.
+echo 如果上次是异常退出（进程被强杀、UAC 被拒），系统里可能还留着指向已停止服务的配置：
+echo 请运行主程序，首页会提示「检测到上次没有清理干净的配置」，点「一键清理残留」即可。
+echo.
+
+if not exist "github-accelerator.exe" (
+    echo [错误] 找不到 github-accelerator.exe
+    pause
+    exit /b 1
+)
+
+start "" "github-accelerator.exe"
 pause

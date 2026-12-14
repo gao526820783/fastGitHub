@@ -48,12 +48,14 @@ Name: "startup"; Description: "开机自动启动"; GroupDescription: "快捷方
 [Files]
 ; 主程序（含 --cleanup / --mcp 模式）
 Source: "..\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-; nginx 运行时：主程序、MITM 配置、mime.types 都被 mitm.conf 引用
-Source: "..\nginx\nginx.exe"; DestDir: "{app}\nginx"; Flags: ignoreversion
-Source: "..\nginx\conf\mitm.conf"; DestDir: "{app}\nginx\conf"; Flags: ignoreversion
-Source: "..\nginx\conf\mime.types"; DestDir: "{app}\nginx\conf"; Flags: ignoreversion
+; nginx 运行时：主程序、MITM 配置、mime.types 都被 mitm.conf 引用。
+; 标记 uninsneveruninstall：卸载时是否删除它们由 [Code] 里的清理结果决定，
+; 清理失败必须保留，否则 hosts 里残留的 127.0.0.1 记录将没有任何工具能修。
+Source: "..\nginx\nginx.exe"; DestDir: "{app}\nginx"; Flags: ignoreversion uninsneveruninstall
+Source: "..\nginx\conf\mitm.conf"; DestDir: "{app}\nginx\conf"; Flags: ignoreversion uninsneveruninstall
+Source: "..\nginx\conf\mime.types"; DestDir: "{app}\nginx\conf"; Flags: ignoreversion uninsneveruninstall
 ; 证书模板：程序运行时自动生成 ca/server 证书，只需带 openssl.cnf
-Source: "..\nginx\certs\openssl.cnf"; DestDir: "{app}\nginx\certs"; Flags: ignoreversion
+Source: "..\nginx\certs\openssl.cnf"; DestDir: "{app}\nginx\certs"; Flags: ignoreversion uninsneveruninstall
 ; VC++ 运行库（x64）：静默安装，避免对方机器缺 VCRUNTIME140.dll
 Source: "vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
@@ -72,15 +74,46 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: st
 ; VC++ 运行库静默安装。已有更新版本时安装器会自行跳过，不强制重启。
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "正在安装 VC++ 运行库..."; Flags: waituntilterminated skipifdoesntexist
 
-[UninstallRun]
-; 关键：卸载删除文件前，先调用程序完整恢复 hosts / 根证书 / git 代理 / PAC。
-; 否则 hosts 里会留下指向 127.0.0.1 的 github.com，而 nginx 已被删除 → 断网。
-; 必须在删除文件之前运行（默认次序），并等待完成。
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--cleanup"; Flags: waituntilterminated skipifdoesntexist runhidden; RunOnceId: "GitHubAcceleratorCleanup"
+[Code]
+var
+  CleanupFailed: Boolean;
+
+function CleanupSucceeded: Boolean;
+begin
+  Result := not CleanupFailed;
+end;
+
+{ 关键：卸载删除文件前，先调用程序完整恢复 hosts（含加速块）/ 根证书 / git 代理 / PAC / SSH 443。
+  [UninstallRun] 不检查退出码，清理失败也会继续卸载，hosts 里会留下指向 127.0.0.1 的
+  github.com 而 nginx 已被删除 → 断网。这里改用 Exec 并检查退出码：
+  失败时提示用户，并保留 nginx 运行文件与状态目录（见 [UninstallDelete] 的 Check）。 }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  ExePath: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    CleanupFailed := False;
+    ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+    if FileExists(ExePath) then
+    begin
+      if not Exec(ExePath, '--cleanup', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+        ResultCode := 1;
+      if ResultCode <> 0 then
+      begin
+        CleanupFailed := True;
+        MsgBox('清理系统配置（hosts / 根证书 / Git 代理 / PAC / SSH 443）失败。' + #13#10 +
+               '为避免卸载后 GitHub 断网，已保留 nginx 运行文件与状态目录；' +
+               '请先手动清理（或重新运行程序清理残留）后再卸载。',
+               mbError, MB_OK);
+      end;
+    end;
+  end;
+end;
 
 [UninstallDelete]
-; 清理运行时生成的证书与日志，避免残留私钥
-Type: filesandordirs; Name: "{app}\nginx\certs"
-Type: filesandordirs; Name: "{app}\nginx\logs"
-Type: filesandordirs; Name: "{app}\nginx\temp"
+; 只在清理成功时删除运行时目录与状态目录（证书私钥、日志、恢复快照、提权脚本）
+Type: filesandordirs; Name: "{app}\nginx"; Check: CleanupSucceeded
+Type: filesandordirs; Name: "{localappdata}\GitHubAcceleratorState"; Check: CleanupSucceeded
 

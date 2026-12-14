@@ -29,12 +29,17 @@ fn fallback_proxy() -> String {
             .map_or(false, |v| v.trim().eq_ignore_ascii_case("0x1"));
         if enabled {
             if let Some(server) = read_reg_value("ProxyServer") {
-                // 可能是 http=127.0.0.1:7890;https=... 的分协议写法
-                let addr = server
-                    .split(';')
-                    .find_map(|seg| seg.strip_prefix("http="))
-                    .unwrap_or(server.trim());
-                if !addr.is_empty() {
+                // 可能是 http=127.0.0.1:7890;https=... 的分协议写法。
+                // 只接受 host:port 形式：`socks=127.0.0.1:1080`、缺端口或带空格的写法
+                // 会被整串塞进 `PROXY ...; DIRECT`，生成浏览器无法解析的非法 PAC 指令。
+                if let Some(addr) = server.split(';').find_map(|seg| {
+                    let seg = seg.trim();
+                    let addr = seg
+                        .strip_prefix("http=")
+                        .or_else(|| seg.strip_prefix("https="))
+                        .unwrap_or(seg);
+                    valid_host_port(addr).then(|| addr.to_string())
+                }) {
                     return format!("PROXY {addr}; DIRECT");
                 }
             }
@@ -43,9 +48,41 @@ fn fallback_proxy() -> String {
     "DIRECT".into()
 }
 
+/// PAC 指令里的地址必须是 host:port（端口 1-65535），不能带协议、路径、等号或空白
+fn valid_host_port(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if addr.contains("://") || addr.contains('/') || addr.contains('=') {
+        return false;
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else { return false };
+    !host.is_empty() && port.parse::<u16>().map_or(false, |p| p != 0)
+}
+
+/// PAC 返回值的语法自检：每一段只能是 DIRECT 或 `PROXY host:port`
+fn valid_pac_directive(value: &str) -> bool {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| {
+            seg.eq_ignore_ascii_case("DIRECT")
+                || seg.strip_prefix("PROXY ").map_or(false, valid_host_port)
+        })
+}
+
 /// PAC 脚本：GitHub 系域名走本地智能代理，其余域名沿用用户原有代理或直连。
 /// `PROXY ...; DIRECT` 让代理不可用时浏览器自动回落，不会断网。
 pub fn pac_script() -> String {
+    let fallback = fallback_proxy();
+    // 生成后再自检一次：非法指令会让浏览器整体解析失败，影响用户所有站点
+    let fallback = if valid_pac_directive(&fallback) {
+        fallback
+    } else {
+        "DIRECT".to_string()
+    };
     format!(
         "function FindProxyForURL(url, host) {{\n\
          \x20   host = host.toLowerCase();\n\
@@ -58,7 +95,7 @@ pub fn pac_script() -> String {
          \x20   return \"{}\";\n\
          }}\n",
         crate::PROXY_PORT,
-        fallback_proxy()
+        fallback
     )
 }
 
@@ -87,6 +124,8 @@ pub struct BrowserStatus {
     pub has_snapshot: bool,
     /// 是否检测到他人设置的 PAC（存在且不是本工具的）
     pub conflicting: bool,
+    /// 上次加速没有恢复干净（快照还在但 PAC 已不是我们的），界面上要给出恢复入口
+    pub needs_cleanup: bool,
 }
 
 pub fn status() -> BrowserStatus {
@@ -100,6 +139,7 @@ pub fn status() -> BrowserStatus {
         auto_config_url: current,
         pac_url: pac,
         has_snapshot,
+        needs_cleanup: has_snapshot && !enabled,
     }
 }
 
@@ -151,11 +191,19 @@ fn write_reg_value(name: &str, value: &str) -> Result<(), String> {
 }
 
 /// 删除注册表值；值不存在视为成功。
+///
+/// 必须先查再删：`reg delete` 的错误文案随系统语言变化（实测中文系统也输出英文
+/// “The system was unable to find the specified registry key or value.”），
+/// 靠 `contains("找不到")` 判断“值不存在”必然失效。
 fn delete_reg_value(name: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
+        if read_reg_value(name).is_none() {
+            return Ok(());
+        }
         let (code, _, err) = run_command("reg", &["delete", IE_SETTINGS, "/v", name, "/f"]);
-        if code != 0 && !err.contains("找不到") {
+        // 删除后再确认一次：值已经不在就算成功
+        if code != 0 && read_reg_value(name).is_some() {
             return Err(format!("删除系统代理配置 {name} 失败：{err}"));
         }
         Ok(())
@@ -193,20 +241,21 @@ fn notify_proxy_changed() {}
 
 /// 启用浏览器加速。会在写系统设置前保存原始值快照。
 pub fn enable() -> Result<String, String> {
-    let stats = crate::gitproxy::get_stats()
-        .ok_or_else(|| "智能代理未运行，无法启用浏览器加速".to_string())?;
-    if !stats.running {
-        return Err("智能代理未运行，无法启用浏览器加速".into());
+    // 只信状态位不够：必须确认端口上真的是本工具的代理，否则 PAC 会指向别人的端口
+    if !crate::gitproxy::is_serving() {
+        return Err("智能代理未在监听（本地端口被占用或被安全软件拦截），未修改系统 PAC 设置".into());
     }
 
-    let current = status();
+    let mut current = status();
     if current.enabled {
         return Ok("浏览器加速已处于启用状态".into());
     }
     // 有快照但当前 PAC 不是我们的：可能用户手动改过或上一次没恢复干净。
-    // 此时绝不能覆盖原值——先要求恢复，避免把用户的 PAC 丢失。
+    // 此时绝不能覆盖原值——先自动恢复一次。旧实现只报错让用户“先点关闭”，
+    // 而未启用时界面上根本没有关闭按钮，用户无路可走。
     if current.has_snapshot {
-        return Err("检测到上次浏览器加速尚未恢复。请先点“关闭浏览器加速”恢复原设置，再重新启用。".into());
+        disable().map_err(|e| format!("检测到上次浏览器加速尚未恢复，自动恢复失败：{e}"))?;
+        current = status();
     }
     if current.conflicting {
         return Err(format!(
@@ -238,31 +287,45 @@ pub fn enable() -> Result<String, String> {
 /// 关闭浏览器加速，恢复启用前的 AutoConfigURL。
 pub fn disable() -> Result<String, String> {
     let snapshot_path = PacSnapshot::path();
-    let bytes = std::fs::read(&snapshot_path)
-        .map_err(|_| "未找到浏览器加速快照，未修改系统设置（可能从未启用，或快照已被清理）".to_string())?;
-    let snapshot: PacSnapshot = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("浏览器加速快照损坏（{e}），为避免误删系统设置，未做修改"))?;
-
-    let restore = match snapshot.auto_config_url {
-        Some(url) => write_reg_value("AutoConfigURL", &url),
-        None => delete_reg_value("AutoConfigURL"),
-    };
-    if let Err(e) = restore {
-        return Err(format!("{e}；快照已保留，请修复后重试"));
+    let current = status();
+    match std::fs::read(&snapshot_path) {
+        Ok(bytes) => {
+            let snapshot: PacSnapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("浏览器加速快照损坏（{e}），为避免误删系统设置，未做修改"))?;
+            let restore = match snapshot.auto_config_url {
+                Some(url) => write_reg_value("AutoConfigURL", &url),
+                None => delete_reg_value("AutoConfigURL"),
+            };
+            if let Err(e) = restore {
+                return Err(format!("{e}；快照已保留，请修复后重试"));
+            }
+            if let Err(e) = std::fs::remove_file(&snapshot_path) {
+                return Err(format!("系统设置已恢复，但快照未能删除：{e}；下次可能重复恢复"));
+            }
+            notify_proxy_changed();
+            Ok("浏览器加速已关闭，系统代理设置已恢复".into())
+        }
+        Err(_) => {
+            // 快照缺失但系统 PAC 仍然指向本工具的地址：只有本工具会写这个 URL，
+            // 移除它是安全的（不猜原值）。否则用户只能手工去注册表里清理。
+            if current.enabled {
+                delete_reg_value("AutoConfigURL")?;
+                notify_proxy_changed();
+                return Ok("浏览器加速已关闭（未找到快照，已移除本工具写入的 PAC 地址）".into());
+            }
+            Err("未找到浏览器加速快照，系统设置未做修改".to_string())
+        }
     }
-    if let Err(e) = std::fs::remove_file(&snapshot_path) {
-        return Err(format!("系统设置已恢复，但快照未能删除：{e}；下次可能重复恢复"));
-    }
-    notify_proxy_changed();
-    Ok("浏览器加速已关闭，系统代理设置已恢复".into())
 }
 
 /// 程序退出时调用：只有确认是当前工具设置的 PAC 才恢复，避免动用户后来改的设置。
-pub fn restore_on_exit() {
+/// 恢复失败必须让调用方知道，退出后 PAC 可能继续指向已经消失的端口。
+pub fn restore_on_exit() -> Result<(), String> {
     let s = status();
     if s.enabled || (s.has_snapshot && s.auto_config_url.is_empty()) {
-        let _ = disable();
+        disable()?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -286,5 +349,43 @@ mod tests {
         let port = crate::PROXY_PORT;
         assert!(pac.contains(&format!("PROXY 127.0.0.1:{port}")));
         assert_eq!(pac_url(), format!("http://127.0.0.1:{port}/proxy.pac"));
+    }
+
+    #[test]
+    fn only_host_port_addresses_are_accepted() {
+        assert!(valid_host_port("127.0.0.1:7890"));
+        assert!(valid_host_port("proxy.example.com:8080"));
+        for bad in [
+            "socks=127.0.0.1:1080",
+            "127.0.0.1",
+            "http://127.0.0.1:7890",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "127.0.0.1:abc",
+            "127.0.0.1 :7890",
+            ":7890",
+            "",
+        ] {
+            assert!(!valid_host_port(bad), "应拒绝非法地址: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn pac_directive_syntax_is_self_checked() {
+        assert!(valid_pac_directive("DIRECT"));
+        assert!(valid_pac_directive("PROXY 127.0.0.1:7890; DIRECT"));
+        assert!(!valid_pac_directive("PROXY socks=127.0.0.1:1080; DIRECT"));
+        assert!(!valid_pac_directive("PROXY 127.0.0.1; DIRECT"));
+        // 生成的 PAC 里的两条返回值都必须是合法指令
+        let pac = pac_script();
+        for line in pac.lines().filter(|l| l.contains("return \"")) {
+            let value = line
+                .split("return \"")
+                .nth(1)
+                .and_then(|s| s.rsplit_once('"'))
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            assert!(valid_pac_directive(value), "非法 PAC 指令: {value:?}");
+        }
     }
 }

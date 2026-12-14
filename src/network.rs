@@ -104,6 +104,8 @@ pub struct DomainStatus {
     pub reachable: bool,
     pub best_latency_ms: Option<u64>,
     pub dns_polluted: bool,
+    /// 系统 DNS 是否解析出了结果；false 时不能显示成“正常”
+    pub system_dns_ok: bool,
 }
 
 /// 检测单个域名状态
@@ -112,11 +114,10 @@ pub fn check_domain(domain: &str) -> DomainStatus {
     let doh_ips = doh_query(domain);
 
     // DNS 污染判断：系统返回的 IP 不在 GitHub 官方网段，而 DoH 返回的是官方 IP
-    // GitHub 官方段：140.82.x / 20.205.x / 192.30.x / 185.199.x（Pages）
     let dns_polluted = !system_ips.is_empty()
         && !doh_ips.is_empty()
-        && doh_ips.iter().any(|ip| is_github_ip(ip))
-        && !system_ips.iter().all(|ip| is_github_ip(ip));
+        && doh_ips.iter().any(|ip| is_official_github_ip(ip))
+        && !system_ips.iter().all(|ip| is_official_github_ip(ip));
 
     let mut candidates = doh_ips.clone();
     for ip in &system_ips {
@@ -142,6 +143,7 @@ pub fn check_domain(domain: &str) -> DomainStatus {
         }
     }
 
+    let system_dns_ok = !system_ips.is_empty();
     DomainStatus {
         domain: domain.to_string(),
         system_ips,
@@ -149,6 +151,7 @@ pub fn check_domain(domain: &str) -> DomainStatus {
         reachable,
         best_latency_ms: best,
         dns_polluted,
+        system_dns_ok,
     }
 }
 
@@ -166,7 +169,7 @@ fn test_latencies(ips: &[String]) -> Vec<LatencyResult> {
 
 /// 综合诊断（域名之间并行：串行时每个域名都要 DoH + 多个 IP 测速，最坏要几分钟）
 pub fn full_diagnostic() -> Vec<DomainStatus> {
-    let domains: Vec<&str> = GITHUB_DOMAINS.iter().take(5).copied().collect();
+    let domains: Vec<&str> = GITHUB_DOMAINS.to_vec();
     thread::scope(|s| {
         let handles: Vec<_> = domains
             .iter()
@@ -183,13 +186,14 @@ pub fn full_diagnostic() -> Vec<DomainStatus> {
                     reachable: false,
                     best_latency_ms: None,
                     dns_polluted: false,
+                    system_dns_ok: false,
                 })
             })
             .collect()
     })
 }
 
-/// 获取最优 hosts 条目（每个域名选延迟最低的 IP，域名之间并行）
+/// 获取最优 hosts 条目（每个域名选延迟最低且通过 HTTPS 校验的 IP，域名之间并行）
 pub fn get_best_hosts_entries() -> Vec<(String, String)> {
     thread::scope(|s| {
         let handles: Vec<_> = GITHUB_DOMAINS
@@ -200,44 +204,108 @@ pub fn get_best_hosts_entries() -> Vec<(String, String)> {
     })
 }
 
+/// 候选 IP 必须同时满足：属于 GitHub 官方网段（过滤 DNS 污染的假 IP）、
+/// TCP 可连、且用正确 SNI/Host 真的能完成一次 HTTPS 请求。
+/// 只测 TCP 会把“能连上但不在服务该域名”的 IP 写进 hosts（实测出现过）。
 fn best_entry(domain: &str) -> Option<(String, String)> {
-    let mut ips = doh_query(domain);
+    let mut ips: Vec<String> = doh_query(domain)
+        .into_iter()
+        .filter(|ip| is_official_github_ip(ip))
+        .collect();
     if ips.is_empty() {
         ips = get_fallback_ips(domain);
     }
-    let mut best: Option<(String, u64)> = None;
-    for r in test_latencies(&ips) {
-        if r.success {
-            let ms = r.latency_ms.unwrap_or(u64::MAX);
-            if best.as_ref().map_or(true, |(_, b)| ms < *b) {
-                best = Some((r.ip, ms));
-            }
+    let mut reachable: Vec<LatencyResult> = test_latencies(&ips)
+        .into_iter()
+        .filter(|r| r.success)
+        .collect();
+    reachable.sort_by_key(|r| r.latency_ms.unwrap_or(u64::MAX));
+    for candidate in reachable.iter().take(3) {
+        if verify_https(domain, &candidate.ip) {
+            return Some((domain.to_string(), candidate.ip.clone()));
         }
     }
-    best.map(|(ip, _)| (domain.to_string(), ip))
+    None
 }
 
-/// 判断 IP 是否属于 GitHub 官方网段
-fn is_github_ip(ip: &str) -> bool {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
-        return false;
+/// 带正确 SNI / Host 头向指定 IP 发一次 HTTPS 请求。
+/// 只要 TLS 握手成功并拿到任意 HTTP 状态码就算通过（raw/codeload 根路径本来就可能 4xx）。
+pub fn verify_https(domain: &str, ip: &str) -> bool {
+    let (code, stdout, _) = run_command(
+        "curl",
+        &[
+            "-s", "-o", "NUL",
+            "-w", "%{http_code}",
+            "--max-time", "8",
+            "--connect-timeout", "5",
+            "--resolve", &format!("{domain}:443:{ip}"),
+            &format!("https://{domain}/"),
+        ],
+    );
+    code == 0 && stdout.trim().parse::<u16>().map_or(false, |c| (100..=599).contains(&c))
+}
+
+/// GitHub 官方网段（api.github.com/meta 公布的 git / web / api / pages 集合）。
+/// 旧实现只认 7 个 /16 前缀，会把 DoH 今天返回的有效 IP（例如 20.247.166.x）全部过滤掉。
+const GITHUB_CIDRS: &[(&str, u8)] = &[
+    ("192.30.252.0", 22),
+    ("185.199.108.0", 22),
+    ("140.82.112.0", 20),
+    ("143.55.64.0", 20),
+    ("20.201.28.0", 24),
+    ("20.205.243.0", 24),
+    ("20.27.177.0", 24),
+    ("20.200.245.0", 24),
+    ("20.248.137.0", 24),
+    ("20.207.73.0", 24),
+    ("20.247.166.0", 24),
+    ("20.26.11.0", 24),
+    ("20.6.7.0", 24),
+];
+
+/// 判断 IP 是否属于 GitHub 官方网段（按 CIDR 精确匹配）
+pub fn is_official_github_ip(ip: &str) -> bool {
+    let value = match ip.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(v) => u32::from(v),
+        Err(_) => return false,
+    };
+    GITHUB_CIDRS.iter().any(|(net, bits)| {
+        let base = match net.parse::<std::net::Ipv4Addr>() {
+            Ok(v) => u32::from(v),
+            Err(_) => return false,
+        };
+        let mask = if *bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+        value & mask == base & mask
+    })
+}
+
+/// 是否是可路由的公网地址；DNS 污染常返回环回、私有或保留地址。
+pub fn is_public_ip(ip: &str) -> bool {
+    match ip.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(v) => {
+            !(v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_unspecified()
+                || v.octets()[0] == 0
+                || v.octets()[0] >= 224)
+        }
+        Err(_) => false,
     }
-    let a = parts[0].parse::<u8>().unwrap_or(0);
-    let b = parts[1].parse::<u8>().unwrap_or(0);
-    matches!((a, b),
-        (140, 82) | (192, 30) | (185, 199) | (20, 205) | (20, 6) | (20, 26) | (20, 27)
-    )
 }
 
+/// 兜底 IP：只在 DoH 全部失败时使用，因此必须落在官方网段内。
+/// 顺序按实测可用性排（140.82.112.3 实测连接超时，排在后面）。
 pub(crate) fn get_fallback_ips(domain: &str) -> Vec<String> {
     match domain {
         "github.com" | "www.github.com" => vec![
-            "140.82.112.3".into(), "140.82.113.3".into(),
-            "140.82.114.3".into(), "140.82.121.3".into(),
+            "20.205.243.166".into(), "20.27.177.113".into(),
+            "140.82.113.3".into(), "140.82.114.3".into(),
         ],
         "codeload.github.com" => vec![
-            "140.82.112.9".into(), "140.82.113.9".into(), "140.82.114.9".into(),
+            "20.205.243.165".into(), "140.82.112.9".into(), "140.82.113.9".into(),
         ],
         "gist.github.com" => vec![
             "140.82.112.5".into(), "140.82.113.5".into(), "140.82.114.5".into(),
@@ -248,6 +316,35 @@ pub(crate) fn get_fallback_ips(domain: &str) -> Vec<String> {
         ],
     }
 }
+
+#[cfg(test)]
+mod ip_filter_tests {
+    use super::{is_official_github_ip, is_public_ip};
+
+    #[test]
+    fn official_ranges_match_by_cidr() {
+        for ip in [
+            "140.82.112.3", "140.82.121.4", "192.30.252.1", "185.199.111.133",
+            "20.205.243.166", "20.247.166.65", "143.55.64.1", "20.27.177.113",
+        ] {
+            assert!(is_official_github_ip(ip), "{ip} 应属于官方网段");
+        }
+        for ip in [
+            "57.155.223.240", "10.0.0.1", "127.0.0.1", "8.8.8.8", "1.2.3.4", "not-an-ip",
+        ] {
+            assert!(!is_official_github_ip(ip), "{ip} 不应属于官方网段");
+        }
+    }
+
+    #[test]
+    fn public_ip_rejects_reserved_ranges() {
+        assert!(is_public_ip("20.205.243.166"));
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "169.254.1.1", "224.0.0.1", "0.0.0.0"] {
+            assert!(!is_public_ip(ip), "{ip} 不应视为公网地址");
+        }
+    }
+}
+
 
 /// HTTPS 连通性测试（通过 curl）
 pub fn test_https(url: &str) -> (bool, u64, String) {

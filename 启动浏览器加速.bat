@@ -3,32 +3,22 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo ============================================
-echo   GitHub 浏览器加速（nginx 无 SNI 反代）
+echo   浏览器加速已整合进主程序
 echo ============================================
 echo.
+echo 旧的 nginx 无 SNI 反代（17894 端口 + URL 改写）已经废弃：
+echo 改写页面里的绝对 URL 会破坏前端内嵌数据，页面会一直停在骨架屏。
+echo.
+echo 现在请直接运行主程序，在界面里按需启用：
+echo   「浏览器加速」  - 系统 PAC 分流，浏览器访问 GitHub 走本地代理
+echo   「浏览器 MITM」 - 本地终止 TLS、上游不带 SNI，不改写任何 URL
+echo.
 
-REM 检查 nginx
-if not exist "nginx\nginx.exe" (
-    echo [错误] 找不到 nginx\nginx.exe
+if not exist "github-accelerator.exe" (
+    echo [错误] 找不到 github-accelerator.exe
+    echo 请先运行 cargo build --release 并把产物复制到本目录
     pause
     exit /b 1
 )
 
-REM 启动 nginx（如果没在跑）
-netstat -ano | findstr ":17894" | findstr LISTENING >nul
-if errorlevel 1 (
-    echo 启动 nginx 反代...
-    start "nginx-nosni" /MIN nginx\nginx.exe -p "%~dp0nginx" -c conf/nosni.conf
-    timeout /t 2 /nobreak >nul
-) else (
-    echo nginx 已在运行，跳过
-)
-
-echo.
-echo 已启动。访问地址：
-echo   http://127.0.0.1:17894/https://github.com/owner/repo
-echo.
-echo 上游 IP 故障转移由 nginx upstream 内置处理，无需守护进程。
-echo 停止服务请运行：停止浏览器加速.bat
-echo.
-timeout /t 3 /nobreak >nul
+start "" "github-accelerator.exe"

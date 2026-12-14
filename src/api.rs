@@ -138,10 +138,22 @@ pub fn hosts_apply() -> ApiResult {
     }
     let entries = network::get_best_hosts_entries();
     if entries.is_empty() {
-        return ApiResult::error("未能获取到可用的 GitHub IP，请检查网络连接");
+        return ApiResult::error("未能获取到可用且通过 HTTPS 校验的 GitHub IP，请检查网络连接");
     }
     match hosts::apply_entries(&entries) {
-        Ok(msg) => ApiResult::success_data(msg, to_value(&entries)),
+        Ok(msg) => {
+            // 写入后必须用真实 URL 复验一次：hosts 是否生效以实际访问为准，失败自动回滚，
+            // 不能只凭“写入成功”就提示已加速
+            let (ok, _, detail) = network::test_https("https://github.com");
+            if !ok {
+                let _ = hosts::clear_entries();
+                return ApiResult::error(format!(
+                    "写入后复验失败（{}），已自动回滚 hosts 修改",
+                    if detail.trim().is_empty() { "无法访问 https://github.com".to_string() } else { detail }
+                ));
+            }
+            ApiResult::success_data(msg, to_value(&entries))
+        }
         Err(e) => ApiResult::error(e),
     }
 }
@@ -173,6 +185,14 @@ pub fn git_info() -> ApiResult {
 
 pub fn git_optimize() -> ApiResult {
     match git::apply_optimizations() {
+        Ok(msg) => ApiResult::success(msg),
+        Err(e) => ApiResult::error(e),
+    }
+}
+
+/// 恢复“Git 优化”时删除的用户配置原值
+pub fn git_restore_optimizations() -> ApiResult {
+    match git::restore_optimization_backup() {
         Ok(msg) => ApiResult::success(msg),
         Err(e) => ApiResult::error(e),
     }
@@ -285,12 +305,13 @@ pub fn gitproxy_status() -> ApiResult {
 
 /// 启用 Git 智能代理：只设置 GitHub HTTPS 远程的 URL 专属代理。
 pub fn gitproxy_enable() -> ApiResult {
-    // 代理未真正监听时（端口被占用/被安全软件拦截）绝不能把 git 指向一个死端口
+    // 代理未真正监听时（端口被占用/被安全软件拦截/已停止）绝不能把 git 指向一个死端口。
+    // 只看状态位不够：状态位只说明启动时成功过，启用前必须真实探测一次端口。
     let stats = match crate::gitproxy::get_stats() {
-        Some(s) if s.running => s,
+        Some(s) if s.running && crate::gitproxy::is_serving() => s,
         _ => {
             return ApiResult::error(
-                "Git 智能代理未启动（本地端口被占用或被安全软件拦截），未修改 Git 代理配置。\
+                "Git 智能代理未在监听（本地端口被占用、被安全软件拦截或已停止），未修改 Git 代理配置。\
                  请关闭占用该端口的程序后重启本工具。",
             )
         }
@@ -419,6 +440,14 @@ pub fn has_pending_gitproxy_restore() -> bool {
 pub fn enable_all() -> ApiResult {
     let mut steps: Vec<Value> = Vec::new();
 
+    // 后面每一步都会把系统设置指向本地代理，代理没在监听就一步都不能动
+    if !crate::gitproxy::is_serving() {
+        return ApiResult::error(
+            "Git 智能代理未在监听（本地端口被占用或被安全软件拦截），未修改任何配置。\
+             请关闭占用该端口的程序后重启本工具。",
+        );
+    }
+
     // 先读当前状态：已经开着的项不重复启用
     let git_on = match git::get_github_proxy() {
         Ok(Some(v)) => git::is_local_smart_proxy(&v, crate::PROXY_PORT),
@@ -529,4 +558,155 @@ pub fn gen_wrappers() -> ApiResult {
         Ok(msg) => ApiResult::success(msg),
         Err(e) => ApiResult::error(e),
     }
+}
+
+fn restore_errors_path() -> std::path::PathBuf {
+    crate::utils::get_state_dir().join("restore-errors.log")
+}
+
+fn write_restore_errors(errors: &[String]) {
+    let path = restore_errors_path();
+    if errors.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let _ = crate::utils::write_bytes(&path, errors.join("\n").as_bytes());
+}
+
+fn read_restore_errors() -> Option<String> {
+    let text = std::fs::read_to_string(restore_errors_path()).ok()?;
+    let text = text.trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// 启动自检：找出上次退出没清理干净、现在指向已停止服务或本工具端口的残留。
+/// 进程被强杀、UAC 被拒、恢复失败都会留下这类状态，不主动提示用户就只会一直“连不上”。
+pub fn residual_report() -> Vec<String> {
+    let mut items = Vec::new();
+    let serving = crate::gitproxy::is_serving();
+
+    let mitm = crate::mitm::status();
+    if mitm.hosts_written && !mitm.nginx_running {
+        items.push("hosts 里仍有浏览器 MITM 记录，但 nginx 没有在运行（GitHub 会指向本机 443 无人应答）".to_string());
+    }
+
+    let browser = crate::browser::status();
+    if browser.enabled && !serving {
+        items.push("系统 PAC 仍指向本工具的代理地址，但本地代理没有在运行".to_string());
+    } else if browser.needs_cleanup {
+        items.push("上次浏览器加速没有恢复干净（恢复快照仍在）".to_string());
+    }
+
+    if let Ok(Some(value)) = git::get_github_proxy() {
+        if git::is_local_smart_proxy(&value, crate::PROXY_PORT) && !serving {
+            items.push("Git 的 GitHub 专属代理仍指向本工具端口，但本地代理没有在运行".to_string());
+        }
+    }
+    if has_pending_gitproxy_restore() {
+        items.push("存在尚未恢复的 Git 智能代理快照".to_string());
+    }
+    if let Some(err) = read_restore_errors() {
+        items.push(format!("上次退出时的恢复没有完成：{err}"));
+    }
+    items
+}
+
+/// 一键清理启动自检发现的残留。只动本工具自己写入的配置，不猜原值。
+pub fn cleanup_residuals() -> ApiResult {
+    let mitm = crate::mitm::status();
+    let browser = crate::browser::status();
+    let git_on = match git::get_github_proxy() {
+        Ok(Some(v)) => git::is_local_smart_proxy(&v, crate::PROXY_PORT),
+        _ => false,
+    } || has_pending_gitproxy_restore();
+
+    let steps = vec![
+        disable_step("浏览器 MITM", mitm.hosts_written || mitm.nginx_running, mitm_disable),
+        disable_step("浏览器加速", browser.enabled || browser.has_snapshot, browser_disable),
+        disable_step("Git 智能代理", git_on, gitproxy_disable),
+    ];
+
+    let first_failed = steps.iter().find(|s| s.get("ok") != Some(&Value::Bool(true)));
+    if let Some(failed) = first_failed {
+        let mut r = ApiResult::error(format!(
+            "{}：{}",
+            failed.get("step").and_then(Value::as_str).unwrap_or(""),
+            failed.get("detail").and_then(Value::as_str).unwrap_or("")
+        ));
+        r.data = Some(json!({"steps": steps}));
+        return r;
+    }
+    write_restore_errors(&[]);
+    ApiResult::success_data("残留配置已清理", json!({"steps": steps}))
+}
+
+/// 程序退出时的统一恢复：Git 代理、系统 PAC、浏览器 MITM。
+/// 失败必须留下来（写入状态目录），下次启动时由 `residual_report` 提示，
+/// 否则 PAC / hosts 会一直指向已经消失的本地服务。
+pub fn restore_on_exit() {
+    let mut errors = Vec::new();
+
+    let github_on = git::get_github_proxy()
+        .ok()
+        .flatten()
+        .is_some_and(|v| git::is_local_smart_proxy(&v, crate::PROXY_PORT));
+    if github_on || has_pending_gitproxy_restore() {
+        let r = gitproxy_disable();
+        if !r.ok {
+            errors.push(format!("Git 代理恢复失败：{}", r.message));
+        }
+    }
+
+    if let Err(e) = crate::browser::restore_on_exit() {
+        errors.push(format!("系统 PAC 恢复失败：{e}"));
+    }
+
+    // MITM 必须一起还原：nginx 随进程退出消失，hosts 里的 127.0.0.1 会让 GitHub 彻底不可达
+    let mitm = crate::mitm::status();
+    if mitm.hosts_written || mitm.nginx_running {
+        if let Err(e) = crate::mitm::disable() {
+            errors.push(format!("浏览器 MITM 还原失败：{e}"));
+        }
+    }
+
+    write_restore_errors(&errors);
+}
+
+/// 卸载清理：在删除程序文件之前把系统配置完整还原。
+///
+/// 比 `disable_all` 多覆盖 hosts 加速块与 SSH 443 块（卸载后没人再维护它们）。
+/// 任何一步失败都返回失败：卸载器据此保留 nginx 运行文件，
+/// 避免出现“hosts 指向 127.0.0.1 而工具已被删除”的断网状态。
+pub fn cleanup_for_uninstall() -> ApiResult {
+    let mitm = crate::mitm::status();
+    let browser = crate::browser::status();
+    let git_on = match git::get_github_proxy() {
+        Ok(Some(v)) => git::is_local_smart_proxy(&v, crate::PROXY_PORT),
+        _ => false,
+    } || has_pending_gitproxy_restore();
+
+    let steps = vec![
+        disable_step("浏览器 MITM", mitm.hosts_written || mitm.nginx_running, mitm_disable),
+        disable_step("浏览器加速", browser.enabled || browser.has_snapshot, browser_disable),
+        disable_step("Git 智能代理", git_on, gitproxy_disable),
+        disable_step(
+            "hosts 加速条目",
+            hosts::get_info().has_accelerator_entries,
+            hosts_clear,
+        ),
+        disable_step("SSH 443 配置", ssh::get_info().has_443_config, ssh_remove),
+    ];
+
+    let first_failed = steps.iter().find(|s| s.get("ok") != Some(&Value::Bool(true)));
+    if let Some(failed) = first_failed {
+        let mut r = ApiResult::error(format!(
+            "{}：{}",
+            failed.get("step").and_then(Value::as_str).unwrap_or(""),
+            failed.get("detail").and_then(Value::as_str).unwrap_or("")
+        ));
+        r.data = Some(json!({"steps": steps}));
+        return r;
+    }
+    write_restore_errors(&[]);
+    ApiResult::success_data("卸载前清理完成", json!({"steps": steps}))
 }

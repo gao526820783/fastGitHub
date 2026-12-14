@@ -6,10 +6,10 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,20 +19,37 @@ pub struct ProxyStats {
     pub running: bool,
     pub port: u16,
     pub total: u64,
+    /// 上游 TCP 连上且隧道里观察到了 TLS 层的字节往来（u2c ≥ TLS_HANDSHAKE_MIN_REPLY）
     pub success: u64,
+    /// 仅 TCP 连上；连上不代表握手或业务成功
+    pub connected: u64,
     pub failed: u64,
     pub retries: u64,
     pub last_ip: String,
     pub cached_ips: Vec<String>,
 }
 
+/// 一条 DoH 缓存：IP 列表 + 写入时间，超过 TTL 后仍可先用，后台再刷新。
+#[derive(Clone)]
+struct CacheEntry {
+    ips: Vec<String>,
+    at: Instant,
+}
+
+struct BadMark {
+    count: u32,
+    at: Instant,
+}
+
 pub struct State {
     pub stats: ProxyStats,
-    cache: HashMap<String, Vec<String>>,
+    cache: HashMap<String, CacheEntry>,
     /// 上次发起 DoH 刷新的时间，用于限流（失败重试时不能每次都起线程打 DoH）
     last_refresh: Option<Instant>,
-    /// 各域名下各 IP 的握手失败次数（按域名 → IP → 次数），达到阈值才降级排序
-    bad_ips: HashMap<String, HashMap<String, u32>>,
+    /// 各域名下各 IP 的握手失败记录（按域名 → IP → 次数与时间），达到阈值才降级排序
+    bad_ips: HashMap<String, HashMap<String, BadMark>>,
+    /// 正在做 DoH 查询的域名：并发连接只让第一个去查，其余先用兜底 IP，避免惊群
+    resolving: HashSet<String>,
 }
 
 impl State {
@@ -40,12 +57,20 @@ impl State {
         self.bad_ips
             .get(host)
             .and_then(|m| m.get(ip))
-            .map_or(false, |n| *n >= BAD_IP_THRESHOLD)
+            .map_or(false, |mark| {
+                // 记录会衰减：网络恢复后旧的黑名单不能一直把可用 IP 压到最后
+                mark.at.elapsed() < BAD_IP_TTL && mark.count >= BAD_IP_THRESHOLD
+            })
     }
 
     fn mark_bad(&mut self, host: &str, ip: &str) {
         let m = self.bad_ips.entry(host.to_string()).or_default();
-        *m.entry(ip.to_string()).or_insert(0) += 1;
+        let mark = m.entry(ip.to_string()).or_insert(BadMark { count: 0, at: Instant::now() });
+        if mark.at.elapsed() >= BAD_IP_TTL {
+            mark.count = 0;
+        }
+        mark.count += 1;
+        mark.at = Instant::now();
     }
 
     fn mark_good(&mut self, host: &str, ip: &str) {
@@ -57,6 +82,10 @@ impl State {
 
 /// DoH 刷新最小间隔
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// DoH 缓存有效期：过期后先用旧值，后台刷新
+const CACHE_TTL: Duration = Duration::from_secs(600);
+/// 坏 IP 记录的有效期，超过后重新计数
+const BAD_IP_TTL: Duration = Duration::from_secs(600);
 /// 单次 TCP 连接超时
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
 /// 单个请求连接上游的总时间预算：旧实现是 4 轮 × 全部 IP × 2.5s，最坏接近 100 秒，
@@ -68,8 +97,19 @@ const TLS_HANDSHAKE_MIN_REPLY: u64 = 512;
 /// 同一 IP 握手失败达到这么多次才降级排序。
 /// 单次失败可能是用户取消操作等偶发情况，立刻换 IP 反而会跳到本网络下同样不可用的 IP。
 const BAD_IP_THRESHOLD: u32 = 2;
+/// 请求头大小上限：本地进程发一个超长头就能让代理无上限分配内存
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// 无 SNI 中继的请求体上限（与 nginx 的 client_max_body_size 保持一致）
+const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+/// 同时存活的连接上限：每条连接 3 个线程，不设上限会被本地进程耗尽资源
+const MAX_CONCURRENT: usize = 256;
+/// 隧道空闲超时：两端都这么久没有数据就断开
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 static PROXY_STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
+/// 最近一次成功读到的统计快照：UI 线程拿不到锁时用它，绝不阻塞界面
+static LAST_STATS: Mutex<Option<ProxyStats>> = Mutex::new(None);
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// 本机代理身份探针：GUI 与 `--mcp` 是两个独立进程，谁先起来谁持有 17891 端口，
 /// 另一个通过 GET /__accel_probe 确认端口上是本工具的代理，而不是别的程序。
@@ -173,8 +213,17 @@ fn serve_listener(listener: TcpListener, state: Arc<Mutex<State>>) {
     thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(client) = stream {
+                // 并发上限：每条连接要起 3 个线程，不设上限会被本地进程耗尽资源
+                if ACTIVE_CONNECTIONS.load(Ordering::Relaxed) >= MAX_CONCURRENT {
+                    let _ = client.shutdown(Shutdown::Both);
+                    continue;
+                }
+                ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
                 let s = state.clone();
-                thread::spawn(move || handle_client(client, s));
+                thread::spawn(move || {
+                    handle_client(client, s);
+                    ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+                });
             }
         }
     });
@@ -202,18 +251,22 @@ fn serve_shared(port: u16, state: Arc<Mutex<State>>) {
 /// 启动代理服务器（非阻塞，在后台线程运行）。
 /// GUI 与 --mcp 是两个进程，都会调用这里；通过 probe + takeover 保证只有一个真正 bind，
 /// 另一个共享同一端口，避免 os error 10048 让整个功能显示“启动失败”。
+///
+/// 只有确认端口上真的是本工具的代理（自己 bind 成功，或探针确认是另一个进程的本工具代理）
+/// 之后才注册状态。失败时绝不注册：否则 `get_stats()` 会一直报 running = true，
+/// 调用方就会把 Git 与系统 PAC 指向一个陌生端口。
 pub fn start(port: u16) -> Result<(), String> {
     let state = Arc::new(Mutex::new(State {
         stats: ProxyStats {
-            running: true,
+            running: false,
             port,
             ..Default::default()
         },
         cache: HashMap::new(),
         last_refresh: None,
         bad_ips: HashMap::new(),
+        resolving: HashSet::new(),
     }));
-    let _ = PROXY_STATE.set(state.clone());
 
     // 竞争窗口内重试 bind：两个进程几乎同时启动时，占位方可能还没进入 accept，
     // 也可能旧 owner 刚退出、端口处于 TIME_WAIT。重试若干次再判定。
@@ -234,6 +287,10 @@ pub fn start(port: u16) -> Result<(), String> {
 
     match listener {
         Some(listener) => {
+            if let Ok(mut st) = state.lock() {
+                st.stats.running = true;
+            }
+            let _ = PROXY_STATE.set(state.clone());
             let warm = state.clone();
             thread::spawn(move || refresh_cache(&warm, None));
             serve_listener(listener, state);
@@ -241,6 +298,10 @@ pub fn start(port: u16) -> Result<(), String> {
         None => {
             // 端口被占：只有确认是本工具自己的代理才共享，其它程序占用仍是真错误。
             if probe_proxy(port) {
+                if let Ok(mut st) = state.lock() {
+                    st.stats.running = true;
+                }
+                let _ = PROXY_STATE.set(state.clone());
                 serve_shared(port, state);
             } else {
                 let detail = last_err
@@ -253,10 +314,34 @@ pub fn start(port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// 真实探测：端口上确实是本工具的代理在监听。
+/// 状态位只说明“启动时成功过”，启用 Git 代理 / 写 PAC 之前必须再确认一次，
+/// 避免把流量指向一个已经死掉（或被别的程序接管的）端口。
+pub fn is_serving() -> bool {
+    let Some(state) = PROXY_STATE.get() else { return false };
+    let port = state.lock().map(|st| st.stats.port).unwrap_or(0);
+    port != 0 && probe_proxy(port)
+}
+
+/// 读统计快照。UI 每帧都会调用，所以用 try_lock：拿不到锁就返回上一次读到的快照，
+/// 绝不因为后台线程正在更新状态而卡住界面。
 pub fn get_stats() -> Option<ProxyStats> {
-    PROXY_STATE
-        .get()
-        .map(|s| s.lock().map(|st| st.stats.clone()).unwrap_or_default())
+    let state = PROXY_STATE.get()?;
+    let snapshot = match state.try_lock() {
+        Ok(st) => {
+            let snapshot = st.stats.clone();
+            if let Ok(mut last) = LAST_STATS.lock() {
+                *last = Some(snapshot.clone());
+            }
+            snapshot
+        }
+        Err(_) => LAST_STATS
+            .lock()
+            .ok()
+            .and_then(|last| last.clone())
+            .unwrap_or_default(),
+    };
+    Some(snapshot)
 }
 
 fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
@@ -271,11 +356,19 @@ fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
         return;
     }
     let mut headers: Vec<String> = Vec::new();
+    let mut header_bytes = first.len();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
+                header_bytes += line.len();
+                if header_bytes > MAX_HEADER_BYTES {
+                    let _ = client.write_all(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    return;
+                }
                 if line == "\r\n" || line == "\n" {
                     break;
                 }
@@ -337,17 +430,18 @@ fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
         None => (target.to_string(), 443),
     };
 
+    // 只服务 GitHub 系域名的 443：本地任何进程都能连上这个端口，
+    // 不限制目标就等于把本工具变成一个通用 TCP 转发器。
+    if !is_github_host(&host) || port != 443 {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+
     if let Ok(mut st) = state.lock() {
         st.stats.total += 1;
     }
 
-    let is_github = is_github_host(&host);
-    let upstream = if is_github {
-        connect_with_retry(&host, port, &state)
-    } else {
-        // 非 GitHub 域名：走系统 DNS 直连，避免影响其他仓库
-        direct_connect(&host, port).map(|s| (s, host.clone()))
-    };
+    let upstream = connect_with_retry(&host, port, &state);
 
     match upstream {
         Some((mut upstream, ip)) => {
@@ -369,13 +463,12 @@ fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
             // TCP 连得上不代表 TLS 握手能成功（IP 不服务该域名、中间设备干扰）。
             // 隧道是裸转发，代理看不到握手结果，只能从字节数推断：
             // 客户端已发数据、上游却几乎没回任何字节就断开 → 握手失败，下次换 IP。
-            if is_github {
-                if let Ok(mut st) = state.lock() {
-                    if c2u > 0 && u2c < TLS_HANDSHAKE_MIN_REPLY {
-                        st.mark_bad(&host, &ip);
-                    } else if u2c >= TLS_HANDSHAKE_MIN_REPLY {
-                        st.mark_good(&host, &ip);
-                    }
+            if let Ok(mut st) = state.lock() {
+                if u2c >= TLS_HANDSHAKE_MIN_REPLY {
+                    st.stats.success += 1;
+                    st.mark_good(&host, &ip);
+                } else if c2u > 0 {
+                    st.mark_bad(&host, &ip);
                 }
             }
         }
@@ -389,17 +482,6 @@ fn handle_client(mut client: TcpStream, state: Arc<Mutex<State>>) {
             thread::spawn(move || refresh_cache(&s, Some(&h)));
         }
     }
-}
-
-fn direct_connect(host: &str, port: u16) -> Option<TcpStream> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(4000)) {
-            let _ = s.set_nodelay(true);
-            return Some(s);
-        }
-    }
-    None
 }
 
 fn connect_with_retry(
@@ -423,7 +505,7 @@ fn connect_with_retry(
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     if let Ok(mut st) = state.lock() {
-                        st.stats.success += 1;
+                        st.stats.connected += 1;
                         st.stats.retries += retries;
                     }
                     return Some((s, ip.clone()));
@@ -442,35 +524,78 @@ fn connect_with_retry(
     None
 }
 
+/// 取候选 IP：DoH 实测到的官方 IP 优先，硬编码兜底放最后。
+///
+/// 关键约束：**绝不在持有状态锁时做 DoH**。`doh_query` 最坏要 4 个 curl × 6 秒，
+/// 而界面每帧都要读同一把锁，锁内查询会让窗口冻结二十多秒，其余连接也被串行阻塞。
 fn resolve_ips(host: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
-    // DoH 实测到的 IP 优先，硬编码兜底放最后：
-    // 失效的兜底 IP 排在前面会先白白吃掉连接超时，真正可用的 IP 反而排不上。
-    let mut ips: Vec<String> = Vec::new();
-    if let Ok(st) = state.lock() {
-        if let Some(cached) = st.cache.get(host) {
-            ips.extend(cached.iter().cloned());
+    // 1) 锁内只读缓存，并决定这次是否需要自己发起 DoH
+    let (cached, stale, need_query) = {
+        let Ok(st) = state.lock() else { return crate::network::get_fallback_ips(host) };
+        match st.cache.get(host) {
+            // 过期也先用旧值，交给后台刷新：连接不能等一次 DoH
+            Some(entry) => (entry.ips.clone(), entry.at.elapsed() >= CACHE_TTL, false),
+            // 没有缓存：并发连接只让第一个去查，其余先用兜底 IP，避免惊群
+            None => (Vec::new(), false, !st.resolving.contains(host)),
         }
-        // 缓存没有该域名（如 api.github.com）时现场 DoH 查询，只保留 GitHub 官方段。
-        // 否则会落到下面的通用兜底 IP（185.199.x = Pages），导致 API 请求 404。
-        if ips.is_empty() {
-            let fresh: Vec<String> = crate::network::doh_query(host)
-                .into_iter()
-                .filter(|ip| is_official_github_ip(ip))
-                .collect();
-            ips.extend(fresh);
+    };
+
+    // 2) 锁外查询
+    let mut ips = cached;
+    if need_query {
+        if let Ok(mut st) = state.lock() {
+            st.resolving.insert(host.to_string());
         }
-        // 兜底按域名取（gist/codeload 与 github.com 不在同一组 IP 上，用通用 IP 会 TLS 握手失败）
-        for ip in crate::network::get_fallback_ips(host) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
+        let fresh = doh_candidates(host);
+        if let Ok(mut st) = state.lock() {
+            st.resolving.remove(host);
+            if !fresh.is_empty() {
+                st.cache.insert(host.to_string(), CacheEntry { ips: fresh.clone(), at: Instant::now() });
+                ips = fresh;
             }
         }
-        // 握手失败过的 IP 排到末尾，但仍保留：全部都失败过时也不至于无 IP 可试
+    } else if stale {
+        let s = state.clone();
+        let h = host.to_string();
+        thread::spawn(move || refresh_cache(&s, Some(&h)));
+    }
+
+    // 3) 兜底按域名取（gist/codeload 与 github.com 不在同一组 IP 上，用通用 IP 会 TLS 握手失败）
+    for ip in crate::network::get_fallback_ips(host) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+
+    // 4) 握手失败过的 IP 排到末尾，但仍保留：全部都失败过时也不至于无 IP 可试
+    if let Ok(st) = state.lock() {
         if ips.iter().any(|ip| st.is_bad(host, ip)) {
             ips.sort_by_key(|ip| st.is_bad(host, ip));
         }
     }
     ips
+}
+
+/// DoH 查询结果：官方网段优先，其后是其它公网 IP。
+///
+/// 硬编码白名单必然落后于 GitHub 实际新增的网段（实测 codeload 返回过 20.247.166.65，
+/// 不在旧白名单里却完全可用），只认白名单会把有效 IP 全部过滤掉。
+/// 非白名单的公网 IP 只作为 CONNECT 模式的候选：那条通道由客户端自己校验证书，
+/// 握手失败的 IP 会被标记并降级；无 SNI 通道不校验证书，因此仍然只连官方网段。
+fn doh_candidates(host: &str) -> Vec<String> {
+    let mut official: Vec<String> = Vec::new();
+    let mut extra: Vec<String> = Vec::new();
+    for ip in crate::network::doh_query(host) {
+        if crate::network::is_official_github_ip(&ip) {
+            if !official.contains(&ip) {
+                official.push(ip);
+            }
+        } else if crate::network::is_public_ip(&ip) && !extra.contains(&ip) {
+            extra.push(ip);
+        }
+    }
+    official.extend(extra);
+    official
 }
 
 fn refresh_cache(state: &Arc<Mutex<State>>, focus: Option<&str>) {
@@ -487,30 +612,32 @@ fn refresh_cache(state: &Arc<Mutex<State>>, focus: Option<&str>) {
         }
         st.last_refresh = Some(Instant::now());
     }
-    let mut hosts: Vec<&str> = vec![
-        "github.com",
-        "codeload.github.com",
-        "raw.githubusercontent.com",
-    ];
+    // 预热域名与 MITM / PAC 覆盖的域名保持一致，否则 api / objects / avatars 永远缓存不命中，
+    // 每次连接都要重新打一次 DoH。
+    let mut hosts: Vec<&str> = crate::mitm::MITM_DOMAINS.to_vec();
     if let Some(f) = focus {
         if !hosts.contains(&f) {
             hosts.insert(0, f);
         }
     }
     let mut new_cache = HashMap::new();
-    for h in hosts {
-        let ips: Vec<String> = crate::network::doh_query(h)
-            .into_iter()
-            .filter(|ip| is_official_github_ip(ip))
+    // 域名之间并行：串行时每个域名最多 4 个 curl × 6 秒，12 个域名会把预热拖到几分钟
+    let resolved: Vec<(String, Vec<String>)> = thread::scope(|s| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|h| s.spawn(move || ((*h).to_string(), doh_candidates(h))))
             .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (host, ips) in resolved {
         if !ips.is_empty() {
-            new_cache.insert(h.to_string(), ips);
+            new_cache.insert(host, CacheEntry { ips, at: Instant::now() });
         }
     }
     if let Ok(mut st) = state.lock() {
         let mut all = Vec::new();
-        for ips in new_cache.values() {
-            for ip in ips {
+        for entry in new_cache.values() {
+            for ip in &entry.ips {
                 if !all.contains(ip) {
                     all.push(ip.clone());
                 }
@@ -521,17 +648,9 @@ fn refresh_cache(state: &Arc<Mutex<State>>, focus: Option<&str>) {
     }
 }
 
-/// 只保留 GitHub 官方网段，过滤 DNS 污染返回的假 IP
+/// 无 SNI 模式同样只连官方网段：这条通道不校验证书，IP 必须先由网段白名单把关。
 fn is_official_github_ip(ip: &str) -> bool {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let a = parts[0].parse::<u8>().unwrap_or(0);
-    let b = parts[1].parse::<u8>().unwrap_or(0);
-    matches!((a, b),
-        (140, 82) | (192, 30) | (185, 199) | (20, 205) | (20, 6) | (20, 26) | (20, 27)
-    )
+    crate::network::is_official_github_ip(ip)
 }
 
 fn is_github_host(host: &str) -> bool {
@@ -544,6 +663,8 @@ fn is_github_host(host: &str) -> bool {
 }
 
 /// 双向转发，返回 (客户端→上游字节数, 上游→客户端字节数)
+///
+/// 两端都设空闲超时：没有超时的隧道会被半开连接一直占着线程和 fd。
 fn tunnel(client: TcpStream, upstream: TcpStream) -> (u64, u64) {
     let mut c_read = match client.try_clone() {
         Ok(c) => c,
@@ -561,6 +682,10 @@ fn tunnel(client: TcpStream, upstream: TcpStream) -> (u64, u64) {
         Ok(u) => u,
         Err(_) => return (0, 0),
     };
+    for s in [&mut c_read, &mut c_write, &mut u_read, &mut u_write] {
+        let _ = s.set_read_timeout(Some(TUNNEL_IDLE_TIMEOUT));
+        let _ = s.set_write_timeout(Some(TUNNEL_IDLE_TIMEOUT));
+    }
 
     let c2u = Arc::new(AtomicU64::new(0));
     let u2c = Arc::new(AtomicU64::new(0));
@@ -638,25 +763,38 @@ fn handle_nosni_relay(
         return;
     }
 
-    // 读取请求体（POST/PUT 的 git push 需要）
-    let content_len = headers
-        .iter()
-        .find_map(|line| {
+    // 请求体：只支持 Content-Length。chunked 请求体没有长度可依，
+    // 旧实现按 Content-Length 读不到就会把请求体整段丢掉再转发出去，必须显式拒绝。
+    let header_value = |name: &str| -> Option<&str> {
+        headers.iter().find_map(|line| {
             let (k, v) = line.split_once(':')?;
-            if k.eq_ignore_ascii_case("content-length") {
-                v.trim().parse::<usize>().ok()
+            if k.trim().eq_ignore_ascii_case(name) {
+                Some(v.trim())
             } else {
                 None
             }
         })
+    };
+    if header_value("transfer-encoding")
+        .map_or(false, |v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        let _ = client.write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    // Content-Length 来自客户端，必须设上限：否则本地任意进程发一个超大值就能让代理分配巨量内存
+    let content_len = header_value("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        let _ = client.write_all(b"HTTP/1.1 400 Bad Body\r\nContent-Length: 0\r\n\r\n");
+    if content_len > MAX_BODY_BYTES {
+        let _ = client.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
-    let ips = resolve_ips(&host, state);
+    // 这条通道不校验证书，候选 IP 必须是官方网段
+    let ips: Vec<String> = resolve_ips(&host, state)
+        .into_iter()
+        .filter(|ip| is_official_github_ip(ip))
+        .collect();
     let mut stream: Option<StreamOwned<ClientConnection, TcpStream>> = None;
     let mut used_ip = String::new();
     let deadline = Instant::now() + CONNECT_BUDGET;
@@ -735,13 +873,36 @@ fn handle_nosni_relay(
     }
     request.push_str("\r\n");
 
-    if upstream.write_all(request.as_bytes()).is_err()
-        || (!body.is_empty() && upstream.write_all(&body).is_err())
-    {
+    if upstream.write_all(request.as_bytes()).is_err() {
         if let Ok(mut st) = state.lock() {
             st.stats.failed += 1;
         }
         return;
+    }
+
+    // 请求体按 Content-Length 流式转发，不整段读进内存
+    let mut remaining = content_len;
+    let mut body_buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(body_buf.len());
+        match reader.read(&mut body_buf[..want]) {
+            Ok(0) | Err(_) => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Body\r\nContent-Length: 0\r\n\r\n");
+                if let Ok(mut st) = state.lock() {
+                    st.stats.failed += 1;
+                }
+                return;
+            }
+            Ok(n) => {
+                if upstream.write_all(&body_buf[..n]).is_err() {
+                    if let Ok(mut st) = state.lock() {
+                        st.stats.failed += 1;
+                    }
+                    return;
+                }
+                remaining -= n;
+            }
+        }
     }
 
     // 上游 → 客户端。GitHub 的响应是 chunked 且连接 keep-alive，不能靠 TCP 关闭

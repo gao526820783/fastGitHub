@@ -1,5 +1,5 @@
 //! Git 配置优化模块
-use crate::utils::run_command;
+use crate::utils::{read_bytes, run_command, write_bytes};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -56,19 +56,94 @@ pub fn get_configs() -> Vec<GitConfigItem> {
         .collect()
 }
 
+/// 被“Git 优化”删除的用户配置原值。
+/// 删除之前必须先记下来：用户可能真的设过 core.compression，不能无声无息地抹掉。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ObsoleteBackup {
+    values: HashMap<String, String>,
+}
+
+fn obsolete_backup_path() -> std::path::PathBuf {
+    crate::utils::get_state_dir().join("git-optimize-backup.json")
+}
+
+fn load_obsolete_backup() -> ObsoleteBackup {
+    serde_json::from_slice(&read_bytes(&obsolete_backup_path())).unwrap_or_default()
+}
+
+fn backup_obsolete_configs() -> Result<(), String> {
+    let mut backup = load_obsolete_backup();
+    let mut changed = false;
+    for key in OBSOLETE_CONFIGS {
+        // 只记录第一次看到的原值，后续重复优化不能覆盖
+        if backup.values.contains_key(*key) {
+            continue;
+        }
+        if let Ok(Some(value)) = read_single_optional(key) {
+            backup.values.insert(key.to_string(), value);
+            changed = true;
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&backup)
+            .map_err(|e| format!("序列化 Git 配置备份失败：{e}"))?;
+        write_bytes(&obsolete_backup_path(), &bytes)
+            .map_err(|e| format!("保存 Git 配置备份失败，已取消删除旧配置：{e}"))?;
+    }
+    Ok(())
+}
+
+pub fn has_optimize_backup() -> bool {
+    obsolete_backup_path().exists()
+}
+
+/// 恢复“Git 优化”时删除的用户配置原值。
+pub fn restore_optimization_backup() -> Result<String, String> {
+    let path = obsolete_backup_path();
+    if !path.exists() {
+        return Err("没有可恢复的 Git 配置备份".into());
+    }
+    let backup: ObsoleteBackup = serde_json::from_slice(&read_bytes(&path))
+        .map_err(|e| format!("Git 配置备份损坏（{e}），未做修改"))?;
+    let mut restored = Vec::new();
+    for (key, value) in &backup.values {
+        git_set_checked(key, value)?;
+        restored.push(key.clone());
+    }
+    if let Err(e) = std::fs::remove_file(&path) {
+        return Err(format!("配置已恢复，但备份文件未能删除：{e}"));
+    }
+    Ok(format!("已恢复 {} 项被删除的配置：{}", restored.len(), restored.join("、")))
+}
+
 pub fn apply_optimizations() -> Result<String, String> {
     let (code, _, _) = run_command("git", &["--version"]);
     if code != 0 {
         return Err("未检测到 Git，请先安装 Git".into());
     }
     let mut count = 0;
+    let mut failed = Vec::new();
     for (key, value, _) in OPTIMIZED_CONFIGS {
-        if git_set(key, value) {
+        let (code, _, err) = run_command("git", &["config", "--global", key, value]);
+        if code == 0 {
             count += 1;
+        } else {
+            // 旧实现忽略失败，“已应用 0 项”也按成功提示，用户以为优化生效了
+            let detail = if err.trim().is_empty() { "Git 命令执行失败".to_string() } else { err.trim().to_string() };
+            failed.push(format!("{key}（{detail}）"));
         }
     }
+    // 先备份再删除：删除用户配置必须可恢复
+    backup_obsolete_configs()?;
     for key in OBSOLETE_CONFIGS {
         let _ = run_command("git", &["config", "--global", "--unset", key]);
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "以下 Git 配置写入失败（其余 {} 项已应用）：{}",
+            count,
+            failed.join("、")
+        ));
     }
     Ok(format!("已应用 {} 项 Git 网络优化配置", count))
 }
@@ -84,15 +159,63 @@ pub fn get_proxy() -> (String, String) {
 /// 只对 GitHub HTTPS 远程生效，避免全局代理把公司内网、GitLab 等仓库也送入本地端口。
 pub const GITHUB_PROXY_KEY: &str = "http.https://github.com.proxy";
 
+/// 旧版本全局代理键在启用前的状态。
+///
+/// 之前用 `Option<Option<String>>` 表达，但 `Some(None)`（已确认原本不存在）序列化成 `null`
+/// 之后读回来会变成 `None`（未知），重启后旧版本遗留的全局代理就永远不会被清理。
+/// 这里用显式带状态的枚举，并兼容旧快照里的 `null` / 字符串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyGlobal {
+    /// 未能安全记录（多值 / 读取失败）：恢复时完全不碰
+    Unknown,
+    /// 已确认原本不存在
+    Absent,
+    /// 原本的唯一值
+    Value(String),
+}
+
+impl Serialize for LegacyGlobal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            LegacyGlobal::Unknown => map.serialize_entry("state", "unknown")?,
+            LegacyGlobal::Absent => map.serialize_entry("state", "absent")?,
+            LegacyGlobal::Value(value) => {
+                map.serialize_entry("state", "value")?;
+                map.serialize_entry("value", value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LegacyGlobal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value {
+            // 旧快照里的 null：无法区分“原本不存在”与“未知”，按安全侧处理（不碰）
+            serde_json::Value::Null => LegacyGlobal::Unknown,
+            serde_json::Value::String(s) => LegacyGlobal::Value(s),
+            serde_json::Value::Object(map) => match map.get("state").and_then(|s| s.as_str()) {
+                Some("absent") => LegacyGlobal::Absent,
+                Some("value") => LegacyGlobal::Value(
+                    map.get("value").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                ),
+                _ => LegacyGlobal::Unknown,
+            },
+            _ => LegacyGlobal::Unknown,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxySnapshot {
     /// None 表示键原本不存在；Some 保留启用前的唯一值。
     pub github: Option<String>,
     /// 旧版本曾把智能代理写入全局代理。
-    /// 外层 None 表示未能安全记录（例如多值/读取失败），恢复时完全不碰；
-    /// Some(None) 表示已确认原本不存在，Some(Some(v)) 表示原本的唯一值。
-    pub legacy_global_http: Option<Option<String>>,
-    pub legacy_global_https: Option<Option<String>>,
+    pub legacy_global_http: LegacyGlobal,
+    pub legacy_global_https: LegacyGlobal,
 }
 
 fn git_config_error(action: &str, key: &str, stderr: &str) -> String {
@@ -167,15 +290,15 @@ pub fn read_single_optional_for_recovery(key: &str) -> Result<Option<String>, St
 /// 保存启用前状态。旧版本曾把本地地址写入全局键；这种"死地址"不能当作原值保留，
 /// 否则关闭时会恢复到一个已停止的端口。识别为本工具地址时记录为"原本不存在"。
 pub fn snapshot_smart_proxy(port: u16) -> Result<ProxySnapshot, String> {
-    fn normalize(value: Result<Option<String>, String>, port: u16) -> Option<Option<String>> {
+    fn normalize(value: Result<Option<String>, String>, port: u16) -> LegacyGlobal {
         match value {
             // 多值或读取失败：无法安全判断，恢复时完全不碰。
-            Err(_) => None,
+            Err(_) => LegacyGlobal::Unknown,
             // 原本不存在。
-            Ok(None) => Some(None),
+            Ok(None) => LegacyGlobal::Absent,
             // 本工具旧版本遗留的本地地址：等同于原本没有用户代理。
-            Ok(Some(v)) if is_local_smart_proxy(&v, port) => Some(None),
-            Ok(Some(v)) => Some(Some(v)),
+            Ok(Some(v)) if is_local_smart_proxy(&v, port) => LegacyGlobal::Absent,
+            Ok(Some(v)) => LegacyGlobal::Value(v),
         }
     }
 
@@ -222,8 +345,8 @@ pub fn restore_smart_proxy(snapshot: &ProxySnapshot, port: u16) -> Result<Vec<St
     }
 
     // 清理旧版本写入的全局值。只有快照完整、当前仍是本工具本地地址时才动。
-    restore_legacy_global("http.proxy", snapshot.legacy_global_http.as_ref(), port, &mut messages)?;
-    restore_legacy_global("https.proxy", snapshot.legacy_global_https.as_ref(), port, &mut messages)?;
+    restore_legacy_global("http.proxy", &snapshot.legacy_global_http, port, &mut messages)?;
+    restore_legacy_global("https.proxy", &snapshot.legacy_global_https, port, &mut messages)?;
 
     Ok(messages)
 }
@@ -237,18 +360,20 @@ fn restore_optional(key: &str, original: Option<&str>) -> Result<(), String> {
 
 fn restore_legacy_global(
     key: &str,
-    original: Option<&Option<String>>,
+    original: &LegacyGlobal,
     port: u16,
     messages: &mut Vec<String>,
 ) -> Result<(), String> {
-    let Some(original) = original else {
+    let original = match original {
         // 启用前未能安全记录全局值，本次恢复不得触碰它。
-        return Ok(());
+        LegacyGlobal::Unknown => return Ok(()),
+        LegacyGlobal::Absent => None,
+        LegacyGlobal::Value(value) => Some(value.as_str()),
     };
     let current = read_single_optional(key)?;
     if current.as_deref().is_some_and(|v| is_local_smart_proxy(v, port)) {
         // 若启用前已有同一个本地 URL，也照快照写回；不能因为值相同就误删。
-        restore_optional(key, original.as_deref())?;
+        restore_optional(key, original)?;
         messages.push(format!("旧版本遗留的全局 {key} 已恢复"));
     }
     Ok(())
@@ -479,8 +604,8 @@ mod proxy_scope_tests {
     fn snapshot(github: Option<&str>) -> ProxySnapshot {
         ProxySnapshot {
             github: github.map(str::to_string),
-            legacy_global_http: Some(None),
-            legacy_global_https: Some(None),
+            legacy_global_http: LegacyGlobal::Absent,
+            legacy_global_https: LegacyGlobal::Absent,
         }
     }
 
@@ -549,8 +674,8 @@ mod proxy_scope_tests {
         env.set_all("http.proxy", &["http://127.0.0.1:17891"]);
         env.set_all("https.proxy", &["http://127.0.0.1:17891"]);
         let mut original = snapshot(None);
-        original.legacy_global_http = Some(Some("http://original-global.invalid:8080".into()));
-        original.legacy_global_https = Some(None);
+        original.legacy_global_http = LegacyGlobal::Value("http://original-global.invalid:8080".into());
+        original.legacy_global_https = LegacyGlobal::Absent;
 
         restore_smart_proxy(&original, 17891).unwrap();
 
@@ -568,8 +693,8 @@ mod proxy_scope_tests {
         env.set_all("https.proxy", &["http://127.0.0.1:17891"]);
 
         let snap = snapshot_smart_proxy(17891).unwrap();
-        assert_eq!(snap.legacy_global_http, Some(None));
-        assert_eq!(snap.legacy_global_https, Some(None));
+        assert_eq!(snap.legacy_global_http, LegacyGlobal::Absent);
+        assert_eq!(snap.legacy_global_https, LegacyGlobal::Absent);
 
         // 关闭时必须清除死地址，而不是把它当成原值恢复。
         restore_smart_proxy(&snap, 17891).unwrap();
@@ -600,13 +725,49 @@ mod proxy_scope_tests {
         let env = TestEnv::new();
         env.set_all("http.proxy", &["http://127.0.0.1:17891", "http://second.invalid:2"]);
         let mut original = snapshot(None);
-        original.legacy_global_http = None;
+        original.legacy_global_http = LegacyGlobal::Unknown;
 
         // 当前全局值是多值，读取会失败；恢复也必须直接跳过而不是报错或删除。
         restore_smart_proxy(&original, 17891).unwrap();
         assert_eq!(
             git_get_all("http.proxy").unwrap(),
             ["http://127.0.0.1:17891", "http://second.invalid:2"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_roundtrip_tests {
+    use super::{LegacyGlobal, ProxySnapshot};
+
+    #[test]
+    fn legacy_global_states_survive_json_roundtrip() {
+        for state in [
+            LegacyGlobal::Unknown,
+            LegacyGlobal::Absent,
+            LegacyGlobal::Value("http://original.invalid:8080".into()),
+        ] {
+            let snapshot = ProxySnapshot {
+                github: None,
+                legacy_global_http: state.clone(),
+                legacy_global_https: state.clone(),
+            };
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            let back: ProxySnapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(back.legacy_global_http, state);
+            assert_eq!(back.legacy_global_https, state);
+        }
+    }
+
+    #[test]
+    fn legacy_snapshots_are_still_readable() {
+        // 旧快照里 Some(None) 已经塌陷成 null：必须能读，且按“未知”安全处理
+        let old = br#"{"github":null,"legacy_global_http":null,"legacy_global_https":"http://x.invalid:1"}"#;
+        let snapshot: ProxySnapshot = serde_json::from_slice(old).unwrap();
+        assert_eq!(snapshot.legacy_global_http, LegacyGlobal::Unknown);
+        assert_eq!(
+            snapshot.legacy_global_https,
+            LegacyGlobal::Value("http://x.invalid:1".into())
         );
     }
 }

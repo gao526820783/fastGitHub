@@ -24,6 +24,8 @@ const TOOLS: &[(&str, &str, ToolHandler)] = &[
     ("gh_hosts_backup", "备份当前 hosts 文件。", api::hosts_backup),
     ("gh_hosts_restore", "从备份恢复 hosts 文件。需要管理员权限。", api::hosts_restore),
     ("gh_git_optimize", "优化 Git 全局参数（HTTP 版本、缓冲、压缩等），用于改善 GitHub 推送/拉取稳定性。", api::git_optimize),
+    ("gh_git_restore_optimizations", "恢复“Git 优化”时删除的用户配置原值（core.compression / gitconfig.retry）。", api::git_restore_optimizations),
+    ("gh_cleanup_residual", "清理上次退出没还原干净的配置（指向已停止本地服务的 PAC / Git 代理 / hosts MITM 记录）。", api::cleanup_residuals),
     ("gh_gen_wrappers", "生成 Git 智能重试脚本（push/pull 失败时自动重试）。", api::gen_wrappers),
 ];
 

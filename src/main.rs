@@ -119,14 +119,17 @@ fn acquire_single_instance() -> bool {
         .collect();
     // 句柄故意不关闭：进程结束前一直持有，命名互斥量才能一直生效
     let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
-    // 句柄为空（权限不足）同样说明已有实例占用，不能再起第二个去抢代理端口
     if !handle.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return true;
     }
 
     // 已有实例：优先让它的托盘线程显示窗口；托盘窗口不存在时直接唤起主窗口
-    if !tray::activate_existing() {
-        tray::show_main_window();
+    let activated = tray::activate_existing() || tray::show_main_window();
+
+    // 互斥量创建失败（权限不足等）不等于“已有实例”：旧实现会把新进程静默退出，
+    // 用户既看不到窗口也看不到报错。这里以“能否唤起已有窗口”为准，唤不起来就照常启动。
+    if handle.is_null() {
+        return !activated;
     }
     false
 }
@@ -134,20 +137,29 @@ fn acquire_single_instance() -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // 状态目录与安装目录分离后，旧版本留在安装目录里的恢复快照要搬过来，
+    // 否则用户会失去“关闭并恢复原配置”的依据。
+    utils::migrate_state_dir();
+
     // MCP stdio 模式：由客户端通过管道拉起，必须先于提权和单实例检查。
     // 提权会断开 stdin/stdout 管道；单实例会把第二次启动（GUI 正在运行时）直接拦掉。
     if args.iter().any(|a| a == "--mcp") {
         // gitproxy_enable / enable_all 依赖本地代理已监听，这里与 GUI 模式保持一致。
-        let _ = gitproxy::start(PROXY_PORT).err();
+        // 启动失败不能丢：api 层会真实探测端口，失败时不会把 Git / PAC 指向死端口。
+        let _ = gitproxy::start(PROXY_PORT);
         mcp::serve();
+        // MCP 客户端断开后进程退出，PAC / Git 代理 / MITM 必须随之还原，
+        // 否则系统会一直指向已经消失的本地服务。
+        api::restore_on_exit();
         return;
     }
 
     // 卸载清理模式：由安装包卸载时调用，必须在提权和单实例检查之前。
-    // 完整恢复 hosts / 根证书 / git 代理 / 注册表 PAC，避免卸载后 hosts 指向
-    // 127.0.0.1 但 nginx 已被删除导致断网。disable_all 内部自行处理提权。
+    // 完整恢复 hosts（含加速块）/ 根证书 / git 代理 / 注册表 PAC / SSH 443，
+    // 避免卸载后 hosts 指向 127.0.0.1 但 nginx 已被删除导致断网。
+    // 清理失败时返回非零退出码，卸载器据此保留 nginx 运行文件。
     if args.iter().any(|a| a == "--cleanup") {
-        let result = api::disable_all();
+        let result = api::cleanup_for_uninstall();
         std::process::exit(if result.ok { 0 } else { 1 });
     }
 

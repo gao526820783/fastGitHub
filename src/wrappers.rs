@@ -1,5 +1,5 @@
 //! 智能 Git 重试脚本生成器
-use crate::utils::get_app_dir;
+use crate::utils::get_state_dir;
 use std::path::PathBuf;
 
 const BAT_CONTENT: &str = r#"@echo off
@@ -66,6 +66,9 @@ function gpull {
         if ($i -lt $max) { Start-Sleep -Seconds 3 }
     }
     Write-Host "[失败] 已重试 $max 次，仍无法拉取" -ForegroundColor Red
+    # 结尾只是 Write-Host 时 $? 仍为 True、$LASTEXITCODE 仍是上一次 git 的值，
+    # 调用方判断不出失败；显式写入非零退出码
+    $global:LASTEXITCODE = 1
 }
 function gpush {
     param([Parameter(ValueFromRemainingArguments=$true)]$Args)
@@ -77,11 +80,13 @@ function gpush {
         if ($i -lt $max) { Start-Sleep -Seconds 3 }
     }
     Write-Host "[失败] 已重试 $max 次，仍无法推送" -ForegroundColor Red
+    $global:LASTEXITCODE = 1
 }
 "#;
 
 pub fn generate() -> Result<String, String> {
-    let dir: PathBuf = get_app_dir().join("scripts");
+    // 写到状态目录而不是 exe 目录：程序装在只读位置时也要能生成
+    let dir: PathBuf = get_state_dir().join("scripts");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("gpull.bat"), BAT_CONTENT).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("gpush.bat"), PUSH_BAT).map_err(|e| e.to_string())?;

@@ -189,8 +189,10 @@ enum TaskResult {
     Diagnose { ok: bool, text: String, https_ok: bool, https_ms: u64, polluted: usize, rows: Vec<DomainRow> },
     /// 一键开启 / 一键关闭的分步结果
     Batch { ok: bool, text: String, steps: Vec<(String, bool, String)> },
-    /// 后台刷新到的状态快照
-    Info(Box<CachedInfo>),
+    /// 后台刷新到的状态快照；gen 是发起刷新的序号，只接受最新一代
+    Info { gen: u64, info: Box<CachedInfo> },
+    /// 开关成功后的定向刷新（后台线程计算，界面线程不再跑子进程）
+    Switch { gen: u64, github_proxy: Option<String>, browser: Option<browser::BrowserStatus>, mitm: Option<mitm::MitmStatus> },
 }
 
 #[derive(Default)]
@@ -206,6 +208,10 @@ struct CachedInfo {
     browser: Option<browser::BrowserStatus>,
     /// 浏览器 MITM 加速状态
     mitm: Option<mitm::MitmStatus>,
+    /// 启动自检发现的残留配置（指向已停止的本地服务）
+    residuals: Vec<String>,
+    /// 是否存在“Git 优化”删除过的用户配置备份
+    optimize_backup: bool,
 }
 
 fn load_info() -> CachedInfo {
@@ -218,6 +224,8 @@ fn load_info() -> CachedInfo {
         system_proxy: Some(proxy::get_system_proxy()),
         browser: Some(browser::status()),
         mitm: Some(mitm::status()),
+        residuals: api::residual_report(),
+        optimize_backup: git::has_optimize_backup(),
     }
 }
 
@@ -230,8 +238,10 @@ enum Action {
     MitmEnable, MitmDisable,
     EnableAll, DisableAll, Diagnose,
     HostsApply, HostsBackup, HostsRestore, HostsClear,
-    GitOpt, ProxySet(String), ProxyClear, GenWrap,
+    GitOpt, GitRestoreOpt, ProxySet(String), ProxyClear, GenWrap,
     SshSetup, SshTest, SshRemove, SshKeygen(String),
+    /// 清理启动自检发现的残留配置
+    CleanupResidual,
     Rescan,
 }
 
@@ -278,6 +288,9 @@ pub struct App {
     proxy_error: Option<String>,
     confirmation: Option<Confirmation>,
     started_at: Instant,
+    /// 异步刷新的请求序号：只接受最新一代的结果，旧快照不能覆盖新状态
+    refresh_gen: u64,
+    applied_gen: u64,
 }
 
 impl App {
@@ -303,6 +316,7 @@ impl App {
             batch_steps: Vec::new(), pending: None, proxy_url_input: String::new(),
             email_input: String::new(), proxy_error,
             confirmation: None, started_at: Instant::now(),
+            refresh_gen: 0, applied_gen: 0,
         };
         // 状态检测要起 git / reg 进程并探测本机端口，放到后台线程；
         // 窗口先带着加载动画出来，不再卡在首帧
@@ -442,11 +456,13 @@ impl App {
     fn refresh_async(&mut self) {
         let tx = self.tx.clone();
         let ctx = egui_context();
+        self.refresh_gen += 1;
+        let gen = self.refresh_gen;
         std::thread::spawn(move || {
             // 检测中途 panic 也必须把结果送回来，否则启动加载动画会一直转下去
             let info = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_info))
                 .unwrap_or_default();
-            let _ = tx.send(TaskResult::Info(Box::new(info)));
+            let _ = tx.send(TaskResult::Info { gen, info: Box::new(info) });
             if let Some(c) = ctx { c.request_repaint(); }
         });
     }
@@ -461,19 +477,31 @@ impl App {
 
     /// 开关成功后只重读这一项的状态，让按钮立刻翻转。
     /// 整轮状态检测要跑 git、注册表、代理端口探测，要好几秒才回来，不能让按钮等它。
+    ///
+    /// 这些读取本身要起 certutil / reg / git 子进程，必须在后台线程做：
+    /// 放在界面线程上，每次开关操作后窗口都会卡一下（证书库大时可达秒级）。
     fn refresh_switch_state(&mut self, action: Action) {
-        let git = || git::get_github_proxy().ok().flatten().unwrap_or_default();
-        match action {
-            Action::EnableProxy | Action::DisableProxy => self.info.github_proxy = git(),
-            Action::BrowserEnable | Action::BrowserDisable => self.info.browser = Some(browser::status()),
-            Action::MitmEnable | Action::MitmDisable => self.info.mitm = Some(mitm::status()),
-            Action::EnableAll | Action::DisableAll => {
-                self.info.github_proxy = git();
-                self.info.browser = Some(browser::status());
-                self.info.mitm = Some(mitm::status());
-            }
-            _ => {}
-        }
+        let tx = self.tx.clone();
+        let ctx = egui_context();
+        self.refresh_gen += 1;
+        let gen = self.refresh_gen;
+        std::thread::spawn(move || {
+            let (github_proxy, browser, mitm) = match action {
+                Action::EnableProxy | Action::DisableProxy => {
+                    (Some(git::get_github_proxy().ok().flatten().unwrap_or_default()), None, None)
+                }
+                Action::BrowserEnable | Action::BrowserDisable => (None, Some(browser::status()), None),
+                Action::MitmEnable | Action::MitmDisable => (None, None, Some(mitm::status())),
+                Action::EnableAll | Action::DisableAll | Action::CleanupResidual => (
+                    Some(git::get_github_proxy().ok().flatten().unwrap_or_default()),
+                    Some(browser::status()),
+                    Some(mitm::status()),
+                ),
+                _ => (None, None, None),
+            };
+            let _ = tx.send(TaskResult::Switch { gen, github_proxy, browser, mitm });
+            if let Some(c) = ctx { c.request_repaint(); }
+        });
     }
 
     fn run<F>(&mut self, action: &Action, f: F)
@@ -502,9 +530,27 @@ impl App {
         // 一次把队列里的结果都取完：任务结果和随后的状态快照常常先后到达
         while let Ok(result) = self.rx.try_recv() {
             match result {
-                TaskResult::Info(info) => {
-                    self.info = *info;
-                    self.loaded = true;
+                TaskResult::Info { gen, info } => {
+                    // 旧的慢快照不能覆盖新状态
+                    if gen >= self.applied_gen {
+                        self.applied_gen = gen;
+                        self.info = *info;
+                        self.loaded = true;
+                    }
+                }
+                TaskResult::Switch { gen, github_proxy, browser, mitm } => {
+                    if gen >= self.applied_gen {
+                        self.applied_gen = gen;
+                        if let Some(value) = github_proxy {
+                            self.info.github_proxy = value;
+                        }
+                        if browser.is_some() {
+                            self.info.browser = browser;
+                        }
+                        if mitm.is_some() {
+                            self.info.mitm = mitm;
+                        }
+                    }
                 }
                 TaskResult::Message { ok, text } => {
                     let action = self.pending.take();
@@ -575,7 +621,14 @@ impl App {
                 Action::BrowserDisable => self.run(&pending, || switched(api::browser_disable(), "关闭成功")),
                 Action::MitmEnable => self.run(&pending, || switched(api::mitm_enable(), "开启成功")),
                 Action::MitmDisable => self.run(&pending, || switched(api::mitm_disable(), "关闭成功")),
-                Action::EnableAll => self.run(&pending, || batch(api::enable_all(), "开启成功")),
+                Action::EnableAll => {
+                    // 一键开启会把 Git 与系统 PAC 都指向本地代理，代理没起来就一步都不能动
+                    if let Some(err) = self.proxy_error.clone() {
+                        self.notify(false, err);
+                    } else {
+                        self.run(&pending, || batch(api::enable_all(), "开启成功"));
+                    }
+                }
                 Action::DisableAll => self.run(&pending, || batch(api::disable_all(), "关闭成功")),
                 Action::Diagnose => {
                     // 诊断结果要表格才看得清，迷你态放不下，直接展开
@@ -588,6 +641,10 @@ impl App {
                 Action::HostsRestore => self.run(&pending, || simple(api::hosts_restore())),
                 Action::HostsClear => self.run(&pending, || simple(api::hosts_clear())),
                 Action::GitOpt => self.run(&pending, || simple(api::git_optimize())),
+                Action::GitRestoreOpt => self.run(&pending, || simple(api::git_restore_optimizations())),
+                Action::CleanupResidual => {
+                    self.run(&pending, || batch(api::cleanup_residuals(), "残留配置已清理"))
+                }
                 Action::ProxySet(url) => self.run(&pending, move || simple(api::git_set_proxy(&url))),
                 Action::ProxyClear => { self.proxy_url_input.clear(); self.run(&pending, || simple(api::git_clear_proxy())); }
                 Action::GenWrap => self.run(&pending, || simple(api::gen_wrappers())),
@@ -694,6 +751,12 @@ impl eframe::App for App {
         // 系统主题变化时 egui 会切换活动样式；同步自绘组件使用的语义色。
         Palette::set_current(ctx.theme());
         BUSY.store(self.busy, Ordering::Relaxed);
+        // 后台任务还在跑时不能关窗：on_exit 要还原 hosts / PAC / Git 代理，
+        // 与正在执行的操作并发会留下改了一半的系统配置。
+        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notify(false, "操作进行中，请等待完成后再关闭窗口");
+        }
         self.poll();
         // 状态还没检测完时不放托盘图标：此刻读到的开关全是默认值，图标会先灰后彩闪一下
         if self.loaded { self.sync_tray(); }
@@ -794,17 +857,10 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 退出时直接读真实配置和持久化快照判断，不依赖可能过期的缓存。
-        let github_on = git::get_github_proxy()
-            .ok()
-            .flatten()
-            .is_some_and(|v| git::is_local_smart_proxy(&v, crate::PROXY_PORT));
-        if github_on || api::has_pending_gitproxy_restore() {
-            // 恢复失败不能在此静默当作成功；保留快照，下次启动仍可重试。
-            let _ = api::gitproxy_disable();
-        }
-        // 浏览器 PAC 必须随程序退出恢复，否则系统会一直指向已停止的代理端口。
-        browser::restore_on_exit();
-        // 退出前主动摘掉托盘图标
+        // Git 代理、系统 PAC、浏览器 MITM 一起还原；失败会写进状态目录，
+        // 下次启动时由启动自检提示，不会悄悄留下指向死端口的配置。
+        api::restore_on_exit();
+        // 退出前主动摘掉托盘图标，并等托盘线程收尾，避免留下幽灵图标
         if let Some(tray) = &self.tray {
             tray.shutdown();
         }
@@ -812,7 +868,7 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn header(&self, ui: &mut egui::Ui, ctx: &egui::Context, a: &Actions) {
+    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, a: &Actions) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             match &self.icon_tex {
@@ -842,7 +898,10 @@ impl App {
                     a.borrow_mut().push(Action::ToggleExpand);
                 }
                 if ghost_btn_sized(ui, "—", false, egui::vec2(24.0, 24.0)) {
-                    crate::tray::minimize_to_tray();
+                    // 托盘不可用时不能隐藏窗口：隐藏后没有任何入口能把它唤回来
+                    if !crate::tray::minimize_to_tray() {
+                        self.notify(false, "托盘图标不可用，无法最小化到托盘");
+                    }
                 }
                 if self.busy {
                     ui.add(egui::Spinner::new().size(12.0).color(primary()));
@@ -906,7 +965,11 @@ impl App {
             "点「启用」后，github.com 的 Git 拉取和推送走本地代理，IP 自动轮换。其他仓库和原有代理设置不变。",
             on, Action::EnableProxy, Action::DisableProxy, self.pending.as_ref(),
         );
-        if let Some(s) = &stats {
+        if let Some(err) = proxy_error {
+            // 启动失败优先展示：此时 stats 为空，绝不能让界面显示“成功 0 失败 0”
+            ui.add_space(5.0);
+            note(ui, &format!("启动失败：{err}"), danger());
+        } else if let Some(s) = &stats {
             ui.add_space(5.0);
             stat_line(ui, &[
                 format!("端口 {}", s.port),
@@ -914,9 +977,6 @@ impl App {
                 format!("失败 {}", s.failed),
                 format!("重试 {}", s.retries),
             ]);
-        } else if let Some(err) = proxy_error {
-            ui.add_space(5.0);
-            note(ui, &format!("启动失败：{err}"), danger());
         }
         ui.add_space(9.0);
 
@@ -930,6 +990,17 @@ impl App {
                 ui.add_space(5.0);
                 note(ui, "检测到其他自动代理脚本，需先在系统里清除。", warning());
             }
+            if s.needs_cleanup {
+                // 快照还在但 PAC 已不是我们的：未启用时也要给出恢复入口，否则用户无路可走
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new("上次浏览器加速没有恢复干净。")
+                        .size(11.0).color(warning())).wrap());
+                    if ghost_btn_sized(ui, "恢复原设置", false, egui::vec2(0.0, 24.0)) {
+                        a.borrow_mut().push(Action::BrowserDisable);
+                    }
+                });
+            }
         }
         ui.add_space(9.0);
 
@@ -941,11 +1012,27 @@ impl App {
         if let Some(s) = &self.info.mitm {
             if !s.certs_ready && !mitm_on {
                 ui.add_space(5.0);
-                note(ui, "证书未生成，启用时自动生成（需 Git for Windows 自带的 openssl）。", warning());
+                note(ui, "证书未生成或已过期，启用时会在本机自动重新签发（无需 openssl）。", warning());
             } else if s.pac_enabled && !mitm_on {
                 ui.add_space(5.0);
                 note(ui, "启用时会自动关闭 PAC 浏览器加速。", warning());
             }
+        }
+
+        // 启动自检发现的残留：指向已停止的本地服务，必须让用户看得见并能一键清理
+        if !self.info.residuals.is_empty() {
+            ui.add_space(9.0);
+            card(ui, |ui| {
+                ui.label(egui::RichText::new("检测到上次没有清理干净的配置").size(12.5).strong().color(warning()));
+                ui.add_space(5.0);
+                for item in &self.info.residuals {
+                    note(ui, &format!("· {item}"), muted());
+                }
+                ui.add_space(7.0);
+                if ghost_btn_sized(ui, "一键清理残留", true, egui::vec2(0.0, 28.0)) {
+                    a.borrow_mut().push(Action::CleanupResidual);
+                }
+            });
         }
 
         if mini { return; }
@@ -1119,6 +1206,16 @@ impl App {
                     ));
                 });
                 ui.add_space(3.0);
+            }
+            if self.info.optimize_backup {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(egui::RichText::new("“一键优化”删除过你的 core.compression / gitconfig.retry，原值已备份。")
+                        .size(11.0).color(warning())).wrap());
+                    if ghost_btn_sized(ui, "恢复原值", false, egui::vec2(0.0, 26.0)) {
+                        a.borrow_mut().push(Action::GitRestoreOpt);
+                    }
+                });
             }
         });
         card(ui, |ui| {
@@ -1621,8 +1718,15 @@ fn diagnose_task() -> TaskResult {
         status: if d.reachable { "可连接".into() } else { "不可达".into() },
         ok: d.reachable,
         latency: d.best_latency_ms.map(|x| format!("{} ms", x)).unwrap_or_else(|| "-".into()),
-        dns: if d.dns_polluted { "污染".into() } else { "正常".into() },
-        polluted: d.dns_polluted,
+        dns: if !d.system_dns_ok {
+            // 系统 DNS 解析不出来时不能显示“正常”
+            "解析失败".into()
+        } else if d.dns_polluted {
+            "污染".into()
+        } else {
+            "正常".into()
+        },
+        polluted: d.dns_polluted || !d.system_dns_ok,
         ips: {
             let v = if d.doh_ips.is_empty() { d.system_ips } else { d.doh_ips };
             v.join(", ")

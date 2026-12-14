@@ -78,14 +78,8 @@ pub fn setup_443() -> Result<String, String> {
     content.extend_from_slice(SSH_BLOCK_BEGIN);
     content.push(b'\n');
     content.extend_from_slice(SSH_CONFIG_HEAD.as_bytes());
-    let key = detect_key();
-    if let Some(key) = &key {
-        // 只在确实存在私钥时才指定 IdentityFile + IdentitiesOnly，
-        // 否则只有 id_rsa 的用户会被迫使用不存在的 id_ed25519 而认证失败
-        content.extend_from_slice(
-            format!("    IdentityFile ~/.ssh/{}\n    IdentitiesOnly yes\n", key).as_bytes(),
-        );
-    }
+    // 刻意不写 IdentityFile / IdentitiesOnly：按固定文件名挑私钥会强制多账号、
+    // 自定义密钥名或硬件密钥的用户用错密钥。交给 ssh 自己的 agent 与默认密钥发现。
     content.extend_from_slice(SSH_CONFIG_TAIL.as_bytes());
     content.extend_from_slice(SSH_BLOCK_END);
     content.push(b'\n');
@@ -99,8 +93,8 @@ pub fn setup_443() -> Result<String, String> {
     write_bytes(&path, &content)?;
 
     let mut msg = String::from("SSH 443 配置已写入文件顶部，GitHub SSH 连接将走 443 端口");
-    if key.is_none() {
-        msg.push_str("（未检测到 SSH 私钥，未指定 IdentityFile）");
+    if detect_key().is_none() {
+        msg.push_str("（未检测到 SSH 私钥，请先生成或添加密钥）");
     }
     Ok(msg)
 }

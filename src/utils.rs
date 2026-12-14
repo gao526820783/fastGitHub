@@ -89,12 +89,54 @@ pub fn get_app_dir() -> PathBuf {
 
 /// 用户可写的状态目录。恢复快照不能放在可能只读的 Program Files 中，
 /// 否则会出现“无法保存原值 → 不敢启用”或重启后丢失恢复信息。
+///
+/// 目录名与安装目录（`%LOCALAPPDATA%\GitHubAccelerator`）刻意区分：安装目录会被卸载器
+/// 删除，状态目录若与之混放，快照、提权脚本和 hosts 副本要么被卸载一起删掉（丢失恢复信息），
+/// 要么残留（卸载后仍在改系统配置）。便携版与安装版也因此不再共用同一份快照。
 pub fn get_state_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("GitHubAccelerator");
+        return PathBuf::from(local_app_data).join("GitHubAcceleratorState");
     }
     get_user_home().join(".github-accelerator")
+}
+
+/// 旧版本把状态文件直接放在 `%LOCALAPPDATA%\GitHubAccelerator`（与安装目录同名）。
+/// 升级后必须把还没恢复的快照搬过来，否则用户会失去“关闭并恢复原配置”的依据。
+pub fn migrate_state_dir() {
+    #[cfg(windows)]
+    {
+        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else { return };
+        let legacy = PathBuf::from(local_app_data).join("GitHubAccelerator");
+        let current = get_state_dir();
+        if legacy == current || !legacy.is_dir() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&current);
+        for name in [
+            "git-smart-proxy.json",
+            "browser-pac.json",
+            "git-optimize-backup.json",
+            "restore-errors.log",
+        ] {
+            let from = legacy.join(name);
+            let to = current.join(name);
+            if from.is_file() && !to.exists() {
+                // 搬不动就复制，绝不能因为权限问题丢掉恢复快照
+                if std::fs::rename(&from, &to).is_err() {
+                    let _ = std::fs::copy(&from, &to);
+                }
+            }
+        }
+        let legacy_backup = legacy.join("backups").join("hosts.backup");
+        let current_backup = current.join("backups").join("hosts.backup");
+        if legacy_backup.is_file() && !current_backup.exists() {
+            if let Some(parent) = current_backup.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy_backup, &current_backup);
+        }
+    }
 }
 
 pub fn read_bytes(path: &Path) -> Vec<u8> {
@@ -103,6 +145,9 @@ pub fn read_bytes(path: &Path) -> Vec<u8> {
 
 /// 原子写入：先写同目录临时文件并落盘，再改名覆盖目标。
 /// 直接 `fs::write` 覆盖系统 hosts 时，中途失败或进程被杀会把原文件截断。
+///
+/// 覆盖已有文件时优先用 `ReplaceFileW`：它保留原文件的 ACL / 属性 / 创建时间。
+/// 纯 rename 只会让新文件继承目录 ACL，hosts 与 `~/.ssh/config` 的权限设置会被改掉。
 pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -119,19 +164,87 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
         .to_string();
     let tmp = path.with_file_name(format!("{}.tmp{}", name, std::process::id()));
 
-    let result = (|| -> std::io::Result<()> {
+    let staged = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
+        Ok(())
     })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
 
+    let result = if path.exists() {
+        // 目标被占用等情况下 ReplaceFileW 会失败；退化为原地覆盖，ACL 同样保留，
+        // 代价是中途被杀可能留下半截文件（内容已经先在临时文件里落盘）。
+        replace_file_preserving_acl(&tmp, path)
+            .or_else(|_| overwrite_in_place(path, data))
+    } else {
+        std::fs::rename(&tmp, path)
+    };
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    let _ = std::fs::remove_file(&tmp);
     Ok(())
+}
+
+/// 用替换文件覆盖目标，保留目标的 ACL / 属性（Windows `ReplaceFileW`）。
+#[cfg(windows)]
+fn replace_file_preserving_acl(replacement: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced_file_name: *const u16,
+            replacement_file_name: *const u16,
+            backup_file_name: *const u16,
+            replace_flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+    const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
+
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let target_w = wide(target);
+    let replacement_w = wide(replacement);
+    let ok = unsafe {
+        ReplaceFileW(
+            target_w.as_ptr(),
+            replacement_w.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_preserving_acl(replacement: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(replacement, target)
+}
+
+/// 原地覆盖：保留文件本身的 ACL 与属性，只换内容。
+fn overwrite_in_place(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 /// 字节串查找子串
@@ -204,6 +317,99 @@ pub fn strip_marked_block(
     Ok(result)
 }
 
+/// 解析一条 hosts 行里的主机名（小写、去掉末尾的点）。注释行与空行返回空。
+///
+/// Windows 对同名多行 hosts 记录会全部返回且顺序不按文件顺序，所以“把块放最前面就能抢占”
+/// 这个前提并不成立：只有把同名旧记录停用掉，写入的记录才会确定生效。
+pub fn hosts_line_domains(line: &[u8]) -> Vec<String> {
+    let trimmed = trim_ascii_bytes(line);
+    if trimmed.is_empty() || trimmed.starts_with(b"#") {
+        return Vec::new();
+    }
+    let mut tokens = trimmed
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|t| !t.is_empty());
+    // 第一个 token 是 IP，其后是主机名，直到行内注释为止
+    if tokens.next().is_none() {
+        return Vec::new();
+    }
+    let mut domains = Vec::new();
+    for token in tokens {
+        if token.starts_with(b"#") {
+            break;
+        }
+        let name = String::from_utf8_lossy(token)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !name.is_empty() {
+            domains.push(name);
+        }
+    }
+    domains
+}
+
+/// 本工具停用冲突行时加的前缀；清除时按前缀原样还原，不丢用户内容。
+pub const DISABLED_LINE_PREFIX: &[u8] = b"#GitHubAccelerator-disabled# ";
+
+/// 把与 `domains` 同名的生效 hosts 行注释掉（原内容保留在注释里，可还原）。
+/// 返回新内容与被停用的域名清单，供调用方如实提示用户。
+pub fn disable_conflicting_lines(content: &[u8], domains: &[&str]) -> (Vec<u8>, Vec<String>) {
+    let wanted: Vec<String> = domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+    let mut out = Vec::with_capacity(content.len() + 64);
+    let mut disabled: Vec<String> = Vec::new();
+    for line in content.split_inclusive(|b| *b == b'\n') {
+        let (body, ending) = split_line_ending(line);
+        if trim_ascii_bytes(body).starts_with(DISABLED_LINE_PREFIX) {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let hit: Option<String> = hosts_line_domains(body)
+            .into_iter()
+            .find(|d| wanted.iter().any(|w| w == d));
+        match hit {
+            Some(domain) => {
+                if !disabled.contains(&domain) {
+                    disabled.push(domain);
+                }
+                out.extend_from_slice(DISABLED_LINE_PREFIX);
+                out.extend_from_slice(body);
+                out.extend_from_slice(ending);
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    (out, disabled)
+}
+
+/// 还原被 `disable_conflicting_lines` 停用的行。
+pub fn restore_disabled_lines(content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len());
+    for line in content.split_inclusive(|b| *b == b'\n') {
+        let (body, ending) = split_line_ending(line);
+        let lead = body.len() - body.iter().skip_while(|b| b.is_ascii_whitespace()).count();
+        let rest = &body[lead..];
+        if rest.starts_with(DISABLED_LINE_PREFIX) {
+            out.extend_from_slice(&body[..lead]);
+            out.extend_from_slice(&rest[DISABLED_LINE_PREFIX.len()..]);
+            out.extend_from_slice(ending);
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+/// 拆出行尾换行（CRLF / LF / 无），其余部分作为行体。
+fn split_line_ending(line: &[u8]) -> (&[u8], &[u8]) {
+    if line.ends_with(b"\r\n") {
+        (&line[..line.len() - 2], &line[line.len() - 2..])
+    } else if line.ends_with(b"\n") {
+        (&line[..line.len() - 1], &line[line.len() - 1..])
+    } else {
+        (line, &[])
+    }
+}
+
 #[cfg(test)]
 mod marked_block_tests {
     use super::strip_marked_block;
@@ -270,15 +476,14 @@ mod marked_block_tests {
     }
 }
 
-/// 解析 hosts 文件行，返回是否为 GitHub 相关条目
+/// 解析 hosts 文件行，返回是否为 GitHub 相关条目。
+/// 按主机名精确匹配：`notgithub.com`、`github.com.evil.example` 都不算。
 #[allow(dead_code)]
 pub fn is_github_hosts_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
-    }
-    GITHUB_DOMAINS.iter().any(|d| lower.contains(&d.to_ascii_lowercase()))
+    let domains = hosts_line_domains(line.as_bytes());
+    domains
+        .iter()
+        .any(|d| GITHUB_DOMAINS.iter().any(|known| known.eq_ignore_ascii_case(d)))
 }
 
 pub const GITHUB_DOMAINS: &[&str] = &[
@@ -291,3 +496,38 @@ pub const GITHUB_DOMAINS: &[&str] = &[
     "avatars.githubusercontent.com",
     "objects.githubusercontent.com",
 ];
+
+#[cfg(test)]
+mod hosts_line_tests {
+    use super::{disable_conflicting_lines, hosts_line_domains, restore_disabled_lines};
+
+    #[test]
+    fn domains_are_parsed_and_comments_ignored() {
+        assert_eq!(hosts_line_domains(b"1.2.3.4 github.com www.github.com\r\n"),
+            vec!["github.com".to_string(), "www.github.com".to_string()]);
+        assert_eq!(hosts_line_domains(b"  1.2.3.4\tGitHub.COM.  # note"), vec!["github.com".to_string()]);
+        assert!(hosts_line_domains(b"# 1.2.3.4 github.com").is_empty());
+        assert!(hosts_line_domains(b"   ").is_empty());
+        // 子串不算：notgithub.com 不是 github.com
+        assert_eq!(hosts_line_domains(b"1.2.3.4 notgithub.com"), vec!["notgithub.com".to_string()]);
+    }
+
+    #[test]
+    fn conflicting_lines_are_disabled_and_restored_losslessly() {
+        let original = b"127.0.0.1 localhost\r\n20.6.7.17 github.com\r\n# user comment\r\n1.1.1.1 api.github.com\r\n";
+        let (disabled, hits) = disable_conflicting_lines(original, &["github.com", "api.github.com"]);
+        assert_eq!(hits, vec!["github.com".to_string(), "api.github.com".to_string()]);
+        assert!(hosts_line_domains(&disabled).iter().all(|d| d != "github.com" && d != "api.github.com"));
+        // 停用后生效的同名记录只剩注释；还原必须逐字节回到原样
+        assert_eq!(restore_disabled_lines(&disabled), original);
+    }
+
+    #[test]
+    fn unrelated_lines_are_untouched() {
+        let original = b"127.0.0.1 localhost\n1.2.3.4 notgithub.com\n";
+        let (disabled, hits) = disable_conflicting_lines(original, &["github.com"]);
+        assert!(hits.is_empty());
+        assert_eq!(disabled, original);
+    }
+}
+

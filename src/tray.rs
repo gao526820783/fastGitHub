@@ -5,7 +5,9 @@
 
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::icon;
 
@@ -226,8 +228,17 @@ unsafe fn hide_main_window() {
 
 /// 标题栏“最小化”按钮入口：隐藏窗口到托盘，进程与托盘图标继续存活。
 /// 隐藏后界面线程不再绘制，恢复只能靠托盘线程，与右键菜单“隐藏窗口”是同一条路径。
-pub fn minimize_to_tray() {
-    unsafe { hide_main_window() }
+/// 托盘不可用时返回 false：此时隐藏窗口会让用户失去唯一的入口。
+pub fn minimize_to_tray() -> bool {
+    if TRAY_HWND.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let hwnd = main_window();
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    true
 }
 
 unsafe fn toggle_main_window() {
@@ -254,17 +265,27 @@ unsafe fn quit_main_window() {
 
 pub struct Tray {
     tx: Sender<Cmd>,
+    done: Arc<AtomicBool>,
 }
 
 impl Tray {
-    /// 在独立线程里建消息窗口并挂上托盘图标
+    /// 在独立线程里建消息窗口并挂上托盘图标。
+    /// 建不起来时返回 None，界面据此禁用“最小化到托盘”。
     pub fn spawn() -> Option<Self> {
         let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
         std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || unsafe { run(rx) })
+            .spawn(move || unsafe { run(rx, ready_tx, done_bg) })
             .ok()?;
-        Some(Tray { tx })
+        // 等托盘线程确认消息窗口建好再返回：否则界面以为托盘可用，
+        // 实际图标永远出不来，窗口却已经被隐藏。
+        match ready_rx.recv_timeout(Duration::from_millis(2000)) {
+            Ok(true) => Some(Tray { tx, done }),
+            _ => None,
+        }
     }
 
     /// 加速开关变化时切换彩色/灰色图标和提示文字
@@ -283,6 +304,13 @@ impl Tray {
         let hwnd = TRAY_HWND.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe { PostMessageW(hwnd, TRAY_WAKE, 0, 0); }
+        }
+        // 等托盘线程真正摘掉图标再退出：进程先退会留下点不动的幽灵图标
+        for _ in 0..40 {
+            if self.done.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -396,7 +424,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
     }
 }
 
-unsafe fn run(rx: Receiver<Cmd>) {
+unsafe fn run(rx: Receiver<Cmd>, ready: Sender<bool>, done: Arc<AtomicBool>) {
     let class = wide(TRAY_CLASS);
     let instance = GetModuleHandleW(std::ptr::null());
     let wc = WNDCLASSEXW {
@@ -419,9 +447,12 @@ unsafe fn run(rx: Receiver<Cmd>) {
         HWND_MESSAGE, 0, instance, std::ptr::null_mut(),
     );
     if hwnd == 0 {
+        let _ = ready.send(false);
+        done.store(true, Ordering::SeqCst);
         return;
     }
     TRAY_HWND.store(hwnd, Ordering::SeqCst);
+    let _ = ready.send(true);
 
     let mut active: Option<bool> = None;
     let mut icon: Hicon = 0;
@@ -469,4 +500,5 @@ unsafe fn run(rx: Receiver<Cmd>) {
     }
     DestroyIcon(icon);
     TRAY_HWND.store(0, Ordering::SeqCst);
+    done.store(true, Ordering::SeqCst);
 }
