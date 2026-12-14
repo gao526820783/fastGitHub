@@ -1,4 +1,4 @@
-; GitHub 加速助手 - Inno Setup 打包脚本
+﻿; GitHub 加速助手 - Inno Setup 打包脚本
 ; 用 Inno Setup 6 编译：ISCC.exe setup.iss
 ; 输出到 installer\output\GitHubAccelerator-Setup.exe
 
@@ -83,10 +83,10 @@ begin
   Result := not CleanupFailed;
 end;
 
-{ 关键：卸载删除文件前，先调用程序完整恢复 hosts（含加速块）/ 根证书 / git 代理 / PAC / SSH 443。
-  [UninstallRun] 不检查退出码，清理失败也会继续卸载，hosts 里会留下指向 127.0.0.1 的
-  github.com 而 nginx 已被删除 → 断网。这里改用 Exec 并检查退出码：
-  失败时提示用户，并保留 nginx 运行文件与状态目录（见 [UninstallDelete] 的 Check）。 }
+// 关键：卸载删除文件前，先调用程序完整恢复 hosts（含加速块）/ 根证书 / git 代理 / PAC / SSH 443。
+// Inno Setup 的 UninstallRun 段不检查退出码，清理失败也会继续卸载，hosts 里会留下指向 127.0.0.1 的
+// github.com 而 nginx 已被删除，导致断网。这里改用 Exec 并检查退出码：
+// 失败时提示用户，并保留 nginx 运行文件与状态目录（见下方 UninstallDelete 段的 Check）。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
